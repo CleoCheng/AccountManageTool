@@ -1309,3 +1309,134 @@ def test_sidecar_lru_slot_eviction_selective_conn_close_and_provider_signature(t
     pfile.write_text("proxies:\n  - name: X\n", encoding="utf-8")
     sig2 = manager._yaml_signature(main_yaml)
     assert sig1 != sig2
+
+
+def test_switch_node_isolated_slot_never_falls_back_to_shared_and_verifies_readback(
+    tmp_path: Path, monkeypatch
+):
+    from src.sidecar_proxy import SidecarProxyManager, expected_country_code_for_node
+
+    manager = SidecarProxyManager(runtime_dir=tmp_path / "strict", proxy_port=17941, ctrl_port=29141)
+    monkeypatch.setattr(
+        manager,
+        "ensure_started",
+        lambda: {"ok": True, "proxy_url": "http://127.0.0.1:17941"},
+    )
+
+    # 1. isolate_slot=True with empty _slot_ports must fail loudly rather than touching shared 17899/17941.
+    manager._slot_ports = []
+    no_slots = manager.switch_node("🇯🇵 Japan | 01", isolate_slot=True, account_id=1)
+    assert no_slots["ok"] is False
+    assert no_slots["switched"] is False
+    assert no_slots.get("proxy_url") == ""
+
+    # 2. Read-back GET returning wrong `now` must fail loudly and clean up the slot.
+    manager._slot_ports = [18010, 18011]
+    deleted: list[str] = []
+
+    def mismatch_ctrl(method: str, path: str, body=None, timeout=1.5):
+        if method == "PUT" and path.startswith("/proxies/KV_SLOT_"):
+            return 204, {}
+        if method == "GET" and path.startswith("/proxies/KV_SLOT_"):
+            return 200, {"name": "KV_SLOT_0", "now": "🇺🇸 Wrong Node"}
+        if method == "GET" and path == "/connections":
+            return 200, {"connections": [{"id": "c1", "metadata": {"inboundName": "kv-slot-0"}}]}
+        if method == "DELETE":
+            deleted.append(path)
+        return 204, {}
+
+    monkeypatch.setattr(manager, "_ctrl_request", mismatch_ctrl)
+    bad = manager.switch_node("🇯🇵 Japan | 01", isolate_slot=True, account_id=55)
+    assert bad["ok"] is False
+    assert "核验失败" in bad["error"]
+    assert 55 not in manager._account_slots
+    assert "/connections/c1" in deleted
+
+    # 3. Active browser accounts are protected during LRU eviction when an idle slot exists.
+    group_now: dict[str, str] = {}
+
+    def strict_ctrl(method: str, path: str, body=None, timeout=1.5):
+        if method == "PUT" and path.startswith("/proxies/KV_SLOT_"):
+            grp = path.rsplit("/", 1)[-1]
+            group_now[grp] = (body or {}).get("name", "")
+            return 204, {}
+        if method == "GET" and path.startswith("/proxies/KV_SLOT_"):
+            grp = path.rsplit("/", 1)[-1]
+            return 200, {"name": grp, "now": group_now.get(grp, "")}
+        if method == "GET" and path == "/connections":
+            return 200, {"connections": []}
+        return 204, {}
+
+    monkeypatch.setattr(manager, "_ctrl_request", strict_ctrl)
+    r_active = manager.switch_node("🇯🇵 Japan | 01", isolate_slot=True, account_id=201)
+    r_idle = manager.switch_node("🇸🇬 Singapore | 01", isolate_slot=True, account_id=202)
+    manager._slot_last_used[r_active["slot"]] = 1.0  # older, but account 201 is actively running!
+    manager._slot_last_used[r_idle["slot"]] = 100.0
+    r_new = manager.switch_node(
+        "🇺🇸 United States | 01",
+        isolate_slot=True,
+        account_id=203,
+        active_account_ids={201},
+    )
+    assert r_new["ok"] is True
+    assert r_new["slot"] == r_idle["slot"]
+    assert manager._account_slots[201] == r_active["slot"]
+
+    # 4. _reapply_slot_nodes drops vanished/rejected slot nodes after hot reload.
+    def reject_sg_ctrl(method: str, path: str, body=None, timeout=1.5):
+        if method == "PUT" and path == f"/proxies/KV_SLOT_{r_idle['slot']}":
+            return 400, {}
+        return strict_ctrl(method, path, body=body, timeout=timeout)
+
+    monkeypatch.setattr(manager, "_ctrl_request", reject_sg_ctrl)
+    manager._reapply_slot_nodes()
+    assert r_idle["slot"] not in manager._slot_nodes
+    assert 203 not in manager._account_slots
+    assert manager._account_slots[201] == r_active["slot"]
+
+    # 5. Country code inference + multi-profile source tags.
+    assert expected_country_code_for_node("🇯🇵 日本高级 IEPL 专线 1") == "JP"
+    assert expected_country_code_for_node("🇨🇳 Taiwan | 01") == "TW"
+    assert expected_country_code_for_node("USbyJPTT | MiyaIP-2 HY2") == "US"
+    assert expected_country_code_for_node("🇬🇧 United Kingdom | 01") == "GB"
+    assert expected_country_code_for_node("🇧🇷 Brazil | 01") == "BR"
+
+    verge_dir = tmp_path / "verge_src"
+    (verge_dir / "profiles").mkdir(parents=True)
+    primary = verge_dir / "clash-verge.yaml"
+    primary.write_text(
+        yaml.safe_dump(
+            {"proxies": [{"name": "🇯🇵 Japan | Flower", "type": "trojan", "server": "jp.example", "port": 443}]},
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    (verge_dir / "profiles" / "wd.yaml").write_text(
+        yaml.safe_dump(
+            {"proxies": [{"name": "🇸🇬 Singapore | WD", "type": "trojan", "server": "sg.example", "port": 443}]},
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    (verge_dir / "profiles.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "current": "fl",
+                "items": [
+                    {"uid": "fl", "type": "remote", "name": "Flower_Trojan.yaml", "file": "fl.yaml"},
+                    {"uid": "wd", "type": "remote", "name": "WestData.conf", "file": "wd.yaml"},
+                ],
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("KEYVAULT_CLASH_CONFIG", raising=False)
+    monkeypatch.setattr("src.sidecar_proxy.find_clash_config_files", lambda: [("Clash Verge Rev", primary)])
+    monkeypatch.setattr("src.sidecar_proxy.find_mihomo_binary", lambda: Path("C:/fake/mihomo.exe"))
+    env = manager.describe_environment()
+    assert {s["name"]: s["count"] for s in env["sources"]} == {"Flower_Trojan.yaml": 1, "WestData.conf": 1}
+    assert {n["name"]: n["source"] for n in env["nodes"]} == {
+        "🇯🇵 Japan | Flower": "Flower_Trojan.yaml",
+        "🇸🇬 Singapore | WD": "WestData.conf",
+    }

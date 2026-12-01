@@ -1,5 +1,6 @@
 import ctypes
 from ctypes import wintypes
+import shutil
 import sys
 import threading
 import time
@@ -24,6 +25,57 @@ def get_base_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
+
+
+def _clear_webview_http_cache(runtime_dir: Path) -> None:
+    """Remove stale WebView2 HTTP/code disk cache while preserving app storage."""
+    default_profile = Path(runtime_dir) / "EBWebView" / "Default"
+    for subdir in ("Cache", "Code Cache"):
+        shutil.rmtree(default_profile / subdir, ignore_errors=True)
+
+
+def install_no_cache_http_adapter() -> None:
+    """Ensure pywebview's local static server never sends cacheable/304 responses.
+
+    ``pywebview.http.BottleServer`` sets ``Cache-Control`` before calling
+    ``bottle.static_file()``, which returns a new ``HTTPResponse`` without
+    those headers. Wrapping ``ThreadedAdapter`` strips validators and forces
+    no-cache headers on every static response.
+    """
+    import webview.http as webview_http
+
+    base_adapter = getattr(webview_http, "ThreadedAdapter", None)
+    if base_adapter is None or getattr(base_adapter, "_kv_no_cache", False):
+        return
+
+    class _NoCacheThreadedAdapter(base_adapter):
+        _kv_no_cache = True
+
+        def run(self, handler) -> None:
+            def _no_cache_handler(environ, start_response):
+                environ.pop("HTTP_IF_MODIFIED_SINCE", None)
+                environ.pop("HTTP_IF_NONE_MATCH", None)
+
+                def _wrapped_start_response(status, headers, exc_info=None):
+                    filtered = [
+                        (k, v)
+                        for k, v in headers
+                        if k.lower() not in ("cache-control", "pragma", "expires", "etag", "last-modified")
+                    ]
+                    filtered.extend([
+                        ("Cache-Control", "no-cache, no-store, must-revalidate"),
+                        ("Pragma", "no-cache"),
+                        ("Expires", "0"),
+                    ])
+                    if exc_info is None:
+                        return start_response(status, filtered)
+                    return start_response(status, filtered, exc_info)
+
+                return handler(environ, _wrapped_start_response)
+
+            super().run(_no_cache_handler)
+
+    webview_http.ThreadedAdapter = _NoCacheThreadedAdapter
 
 
 def set_windows_app_icon(window_title: str, icon_path: Path) -> None:
@@ -207,6 +259,9 @@ def main() -> None:
                 login_tools.close()
 
         window.events.closing += _on_closing
+
+        _clear_webview_http_cache(runtime_dir)
+        install_no_cache_http_adapter()
 
         webview.start(
             private_mode=False,

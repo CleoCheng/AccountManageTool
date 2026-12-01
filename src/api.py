@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from src.browser_service import (
     _call_supported,
+    _is_sidecar_port_url,
     _profile_has_active_lock,
     launch_isolated_browser,
     purge_legacy_google_profiles,
@@ -37,7 +38,8 @@ from src.maintenance_service import (
     shutdown_auth_relays,
 )
 from src.parser import parse_account_text, parse_domain_email_file, parse_domain_email_text
-from src.proxy_service import detect_proxy_environment
+from src.proxy_service import activate_proxy_node, detect_proxy_environment
+from src.sidecar_proxy import expected_country_code_for_node, get_sidecar_proxy_manager
 from src.totp_service import (
     generate_account_persona,
     generate_random_base32_secret,
@@ -483,6 +485,8 @@ class AccountApi:
         account = self.db.get_account(int(account_id))
         if not account:
             return {"ok": False, "error": "账号不存在"}
+        if account.get("health_status") == "已售出":
+            return {"ok": False, "error": "该账号已售出，已禁止启动浏览器以避免误触风控"}
         if account["account_type"] == "域名邮箱":
             fp_cfg = account.get("fp_config") or {}
             if not (fp_cfg.get("node_locked") and str(fp_cfg.get("proxy_node") or "").strip()):
@@ -1067,7 +1071,12 @@ class AccountApi:
             return {"ok": False, "error": "账号不存在"}
         if acc.get("account_type") != "Google":
             return {"ok": False, "error": "请选择一个 Google 账号"}
-        proxy = str((acc.get("fp_config") or {}).get("proxy") or "").strip()
+        if acc.get("health_status") == "已售出":
+            return {"ok": False, "error": "该账号已售出，已禁止启动浏览器或执行 OAuth 授权以避免误触风控"}
+        runtime_proxy, proxy_err, _ = self._resolve_account_runtime_proxy(acc)
+        if proxy_err and (acc.get("fp_config") or {}).get("proxy_node"):
+            return {"ok": False, "error": proxy_err}
+        proxy = runtime_proxy or str((acc.get("fp_config") or {}).get("proxy") or "").strip()
         settings = self._ensure_settings()
         env_cfg = resolve_browser_env_config(
             acc,
@@ -1118,11 +1127,46 @@ class AccountApi:
             return {"ok": False, "error": "账号不存在"}
         return reset_rejected_login_session(self.data_dir, int(account_id))
 
+    def _resolve_account_runtime_proxy(self, acc: dict) -> tuple[str, str, dict | None]:
+        """Resolve the verified runtime proxy URL for ``acc``, activating any bound node in an isolated slot."""
+        fp = acc.get("fp_config") or {}
+        proxy = str(fp.get("proxy") or "").strip()
+        proxy_node = str(fp.get("proxy_node") or "").strip()
+        if proxy_node:
+            sw = _call_supported(
+                activate_proxy_node,
+                acc.get("account_type", "ChatGPT"),
+                proxy,
+                proxy_node,
+                isolate_slot=True,
+                account_id=int(acc["id"]),
+            )
+            if not isinstance(sw, dict) or not sw.get("ok"):
+                err = (
+                    sw.get("error") if isinstance(sw, dict) else ""
+                ) or f"激活绑定节点 [{proxy_node}] 失败，已拒绝回退至共享端口"
+                return "", err, sw if isinstance(sw, dict) else None
+            resolved = str(sw.get("proxy_url") or proxy).strip()
+            return resolved, "", sw
+        if _is_sidecar_port_url(proxy):
+            started = get_sidecar_proxy_manager().ensure_started()
+            if started.get("ok") and str(started.get("proxy_url") or "").strip():
+                return str(started["proxy_url"]).strip(), "", None
+            return "", str(started.get("error") or "独立代理内核未启动"), None
+        return proxy, "", None
+
     def probe_live_validation(self, account_id: int) -> dict:
         acc = self.db.get_account(int(account_id))
         if not acc:
             return {"ok": False, "error": "账号不存在"}
-        proxy = str((acc.get("fp_config") or {}).get("proxy") or "").strip()
+        fp = acc.get("fp_config") or {}
+        proxy_node = str(fp.get("proxy_node") or "").strip()
+        if proxy_node:
+            runtime_proxy, err, _ = self._resolve_account_runtime_proxy(acc)
+            if err:
+                return {"ok": False, "error": err}
+            return probe_live_validation_challenge(acc, proxy_url=runtime_proxy)
+        proxy = str(fp.get("proxy") or "").strip()
         return probe_live_validation_challenge(acc, proxy_url=proxy)
 
     def clear_antigravity_cache(self) -> dict:
@@ -1190,9 +1234,14 @@ class AccountApi:
             except Exception:
                 target_id = None
 
+        if target_id is not None:
+            active_acc = self.db.get_account(int(target_id))
+            if not active_acc or active_acc.get("health_status") == "已售出":
+                target_id = None
+
         if target_id is None:
             plat = detect_url_platform(clean_url)
-            all_accs = self.db.list_accounts()
+            all_accs = [a for a in self.db.list_accounts() if a.get("health_status") != "已售出"]
             picked = (
                 next((a for a in all_accs if a.get("account_type") == plat and a.get("health_status") == "可用"), None)
                 or next((a for a in all_accs if a.get("account_type") == plat), None)
@@ -1213,9 +1262,33 @@ class AccountApi:
         acc = self.db.get_account(int(account_id))
         if not acc:
             return {"ok": False, "error": "账号不存在"}
-        proxy = str((acc.get("fp_config") or {}).get("proxy") or "").strip()
-        res = probe_proxy_geo(proxy)
+        fp = acc.get("fp_config") or {}
+        proxy_node = str(fp.get("proxy_node") or "").strip()
+        runtime_proxy, err, sw = self._resolve_account_runtime_proxy(acc)
+        if err:
+            return {"ok": False, "error": err, "proxy_node": proxy_node}
+        res = probe_proxy_geo(runtime_proxy)
+        res["proxy_node"] = proxy_node
+        res["runtime_proxy"] = runtime_proxy
+        if isinstance(sw, dict) and sw.get("slot") is not None:
+            res["slot"] = sw["slot"]
         if res.get("ok"):
+            if proxy_node:
+                expected_cc = expected_country_code_for_node(proxy_node)
+                probed_cc = str(res.get("country_code") or "").strip().upper()
+                mismatch = bool(expected_cc and probed_cc and expected_cc != probed_cc)
+                res["expected_country_code"] = expected_cc
+                res["region_mismatch"] = mismatch
+                if mismatch:
+                    mismatch_warn = (
+                        f"绑定节点 [{proxy_node}] 期望地区 {expected_cc}，"
+                        f"实测出口为 {probed_cc} ({res.get('ip')})！"
+                    )
+                    res["warning"] = (
+                        f"{mismatch_warn}；{res['warning']}"
+                        if res.get("warning")
+                        else mismatch_warn
+                    )
             updated = self.db.update_account_fp_geo_silent(
                 int(account_id),
                 res,
@@ -1223,6 +1296,19 @@ class AccountApi:
             )
             self._notify_hud_account(updated)
             return {**res, "account": updated}
+        return res
+
+    def verify_proxy_node(self, proxy_node: str, account_id: int | None = None) -> dict:
+        target = str(proxy_node or "").strip()
+        if not target:
+            return {"ok": False, "error": "请先选择要检测的代理节点"}
+        aid = int(account_id) if account_id not in (None, "", 0, "0") else None
+        res = get_sidecar_proxy_manager().verify_node_exit(target, account_id=aid)
+        if res.get("ok") and res.get("region_mismatch"):
+            res["warning"] = (
+                f"节点期望地区 {res.get('expected_country_code')}，"
+                f"实测出口为 {res.get('country_code')} ({res.get('ip')})！"
+            )
         return res
 
     def get_appeal_channels(self) -> dict:

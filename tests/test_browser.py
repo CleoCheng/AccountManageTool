@@ -2432,3 +2432,118 @@ def test_failed_proxy_node_blocks_non_google_direct_launch_and_inject_idempotent
     assert "__kv_capsule_render_timer" in autologin_src
     assert "__kv_ensure_timer" in autologin_src
     assert "seqAtCopy" in autologin_src
+
+
+def test_launch_isolated_browser_blocks_when_bound_node_fails_even_with_saved_proxy_url(
+    tmp_path: Path, monkeypatch
+):
+    fake_chrome = tmp_path / "chrome.exe"
+    fake_chrome.write_bytes(b"")
+    monkeypatch.delenv("KEYVAULT_BROWSER_PATH", raising=False)
+    monkeypatch.setattr(browser_service, "find_chromium_executable", lambda: str(fake_chrome))
+    monkeypatch.setattr(
+        browser_service,
+        "activate_proxy_node",
+        lambda *a, **kw: {"ok": False, "switched": False, "error": "独立代理内核未找到节点"},
+    )
+    launched, _ = _stub_launch(monkeypatch)
+
+    for saved_proxy in ("http://127.0.0.1:17899", "http://127.0.0.1:17898"):
+        account = {
+            "id": 450,
+            "account_type": "域名邮箱",
+            "account": "strict_bound@staff.example",
+            "fp_config": {
+                "proxy": saved_proxy,
+                "proxy_node": "🇯🇵 日本高级 IEPL 专线 1",
+                "node_locked": True,
+            },
+        }
+        res = browser_service.launch_isolated_browser(tmp_path / "data", account)
+        assert res["ok"] is False
+        assert "未找到节点" in res["error"] or "阻止启动" in res["error"]
+        assert launched == []
+
+
+def test_launch_isolated_browser_blocks_running_profile_proxy_port_mismatch(
+    tmp_path: Path, monkeypatch
+):
+    fake_chrome = tmp_path / "chrome.exe"
+    fake_chrome.write_bytes(b"")
+    monkeypatch.delenv("KEYVAULT_BROWSER_PATH", raising=False)
+    monkeypatch.setattr(browser_service, "find_chromium_executable", lambda: str(fake_chrome))
+    launched, _ = _stub_launch(monkeypatch)
+
+    data_dir = tmp_path / "data_mismatch"
+    profile_dir = data_dir / "browsers" / "acc_451"
+    profile_dir.mkdir(parents=True)
+
+    # First launch succeeds on slot port 17900.
+    slot_port = ["http://127.0.0.1:17900"]
+    monkeypatch.setattr(
+        browser_service,
+        "activate_proxy_node",
+        lambda *a, **kw: {"ok": True, "switched": True, "node": a[2], "proxy_url": slot_port[0]},
+    )
+    account = {
+        "id": 451,
+        "account_type": "域名邮箱",
+        "account": "running@staff.example",
+        "fp_config": {"proxy": "http://127.0.0.1:17899", "proxy_node": "🇯🇵 Japan | 01"},
+    }
+    first = browser_service.launch_isolated_browser(data_dir, account)
+    assert first["ok"] is True
+    assert first["runtime_proxy"] == "http://127.0.0.1:17900"
+
+    # Simulate Chrome holding an active profile lock while a restart shifts the assigned slot to 17902.
+    (profile_dir / "SingletonLock").write_text("1", encoding="utf-8")
+    slot_port[0] = "http://127.0.0.1:17902"
+    launched.clear()
+    blocked = browser_service.launch_isolated_browser(data_dir, account)
+    assert blocked["ok"] is False
+    assert blocked.get("proxy_mismatch_running") is True
+    assert "17900" in blocked["error"] and "17902" in blocked["error"]
+    assert launched == []
+
+    # Switching node on the SAME slot port (17900 -> 17900) is permitted seamlessly.
+    slot_port[0] = "http://127.0.0.1:17900"
+    same_port = browser_service.launch_isolated_browser(data_dir, account)
+    assert same_port["ok"] is True
+
+
+def test_claude_explicit_bound_node_failure_never_falls_back_to_stale_port(
+    tmp_path: Path, monkeypatch
+):
+    import src.sidecar_proxy as sidecar_module
+
+    fake_chrome = tmp_path / "chrome.exe"
+    fake_chrome.write_bytes(b"")
+    monkeypatch.delenv("KEYVAULT_BROWSER_PATH", raising=False)
+    monkeypatch.setattr(browser_service, "find_chromium_executable", lambda: str(fake_chrome))
+    monkeypatch.setattr(
+        browser_service,
+        "activate_proxy_node",
+        lambda *a, **kw: {"ok": False, "switched": False, "error": "node missing"},
+    )
+    monkeypatch.setattr(browser_service, "_is_local_port_open", lambda port, timeout=0.08: True)
+
+    class _StubSidecar:
+        def describe_environment(self, account_type=""):
+            return {
+                "nodes": [{"name": "US | MiyaIP-2 HY2"}],
+                "ports": [{"port": 7897, "url": "http://127.0.0.1:7897", "label": "AI-US", "bound_group": "US"}],
+            }
+
+    monkeypatch.setattr(sidecar_module, "get_sidecar_proxy_manager", lambda: _StubSidecar())
+    launched, _ = _stub_launch(monkeypatch)
+
+    # Even with 7897 open, an explicitly bound node that failed activation must refuse to launch.
+    claude_sidecar = _claude_account(account_id=452, proxy="", proxy_node="US | Explicit Bound")
+    res1 = browser_service.launch_isolated_browser(tmp_path / "data", claude_sidecar)
+    assert res1["ok"] is False
+    assert launched == []
+
+    claude_stale = _claude_account(account_id=453, proxy="http://127.0.0.1:17898", proxy_node="US | Explicit Bound")
+    res2 = browser_service.launch_isolated_browser(tmp_path / "data", claude_stale)
+    assert res2["ok"] is False
+    assert launched == []

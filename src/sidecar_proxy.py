@@ -163,6 +163,45 @@ def _is_blocked_hk_cn_ru(region: str) -> bool:
     )
 
 
+_REGION_TO_CC = {
+    "🇺🇸 美国 (US)": "US",
+    "🇸🇬 新加坡 (SG)": "SG",
+    "🇯🇵 日本 (JP)": "JP",
+    "🇨🇳 台湾 (TW)": "TW",
+    "🇭🇰 香港 (HK)": "HK",
+    "🇰🇷 韩国 (KR)": "KR",
+    "🇬🇧 英国 (UK)": "GB",
+    "🇩🇪 德国 (DE)": "DE",
+    "🇨🇦 加拿大 (CA)": "CA",
+}
+
+
+def expected_country_code_for_node(node_name: str) -> str:
+    """Infer the expected ISO 3166-1 alpha-2 exit country code from a node name.
+
+    Returns ``""`` when the node name carries no unambiguous country marker.
+    """
+    name = str(node_name or "").strip()
+    if not name:
+        return ""
+    region = classify_node_region(name)
+    if region in _REGION_TO_CC:
+        return _REGION_TO_CC[region]
+    # Decode regional-indicator Unicode flag emojis (e.g. 🇦🇺 -> AU, 🇧🇷 -> BR)
+    # when the legacy bucket is "🌍 其他地区". Skip 🇨🇳 which subscriptions use
+    # ambiguously for Taiwan/Hong Kong nodes.
+    indicators = [ch for ch in name if 0x1F1E6 <= ord(ch) <= 0x1F1FF]
+    for i in range(len(indicators) - 1):
+        code = chr(ord("A") + ord(indicators[i]) - 0x1F1E6) + chr(
+            ord("A") + ord(indicators[i + 1]) - 0x1F1E6
+        )
+        if code == "UK":
+            return "GB"
+        if code and code != "CN":
+            return code
+    return ""
+
+
 def rank_nodes_for_workbuddy(nodes: list[dict]) -> list[dict]:
     """Rank residential/ISP exits first, then clean regions ahead of HK.
 
@@ -414,6 +453,7 @@ class SidecarProxyManager:
         client_label, yaml_path = configs[0]
         primary_path = Path(yaml_path)
         yaml_files: list[Path] = [primary_path]
+        path_sources: dict[str, str] = {str(primary_path): primary_path.name}
 
         if not (os.environ.get("KEYVAULT_CLASH_CONFIG") or "").strip():
             profiles_index = primary_path.parent / "profiles.yaml"
@@ -428,9 +468,14 @@ class SidecarProxyManager:
                 except Exception:
                     profiles_data = {}
                 if isinstance(profiles_data, dict):
+                    current_uid = str(profiles_data.get("current") or "").strip()
                     for item in profiles_data.get("items") or []:
                         if not isinstance(item, dict):
                             continue
+                        if current_uid and str(item.get("uid") or "").strip() == current_uid:
+                            cur_name = str(item.get("name") or item.get("file") or "").strip()
+                            if cur_name:
+                                path_sources[str(primary_path)] = cur_name
                         # Local/merged profiles are also valid sources of leaf
                         # proxies, so scan them alongside remote subscriptions.
                         if item.get("type") not in ("remote", "local") or not item.get("file"):
@@ -440,10 +485,16 @@ class SidecarProxyManager:
                         )
                         if profile_path.is_file():
                             yaml_files.append(profile_path)
+                            src_label = str(
+                                item.get("name") or item.get("file") or profile_path.stem
+                            ).strip()
+                            path_sources[str(profile_path)] = src_label or profile_path.stem
 
             provider_dir = primary_path.parent / "proxy_provider"
             if provider_dir.is_dir():
-                yaml_files.extend(sorted(provider_dir.glob("*.yaml")))
+                for pfile in sorted(provider_dir.glob("*.yaml")):
+                    yaml_files.append(pfile)
+                    path_sources[str(pfile)] = pfile.stem
 
         loaded: list[tuple[Path, dict]] = []
         per_file_hosts: dict[str, dict[str, str]] = {}
@@ -475,6 +526,7 @@ class SidecarProxyManager:
         invalid_servers = (None, "", "1.1.1.1", "2.2.2.2", "0.0.0.0")
         for path, data in loaded:
             file_hosts = per_file_hosts.get(str(path), {})
+            file_source = path_sources.get(str(path), path.stem)
             for px in data.get("proxies") or []:
                 if not isinstance(px, dict):
                     continue
@@ -501,6 +553,7 @@ class SidecarProxyManager:
                         "type": ptype,
                         "server": resolved_srv,
                         "region": classify_node_region(nname),
+                        "source": file_source,
                         "delay": None,
                     }
                 )
@@ -521,6 +574,13 @@ class SidecarProxyManager:
             nodes = rank_nodes_for_workbuddy(nodes)
         elif is_claude:
             nodes = rank_nodes_for_claude(nodes)
+
+        source_counts: dict[str, int] = {}
+        for n in node_summaries:
+            src = str(n.get("source") or "").strip()
+            if src:
+                source_counts[src] = source_counts.get(src, 0) + 1
+        sources = [{"name": k, "count": v} for k, v in source_counts.items()]
 
         with self._lock:
             running = self._proc is not None and self._proc.poll() is None
@@ -584,6 +644,7 @@ class SidecarProxyManager:
             "system_proxy": sys_proxy,
             "ports": ports,
             "nodes": nodes,
+            "sources": sources,
             "current_groups": {SIDECAR_GROUP_NAME: active_node_snapshot} if active_node_snapshot else {},
             "active_node": active_node_snapshot,
             "sidecar": bool(sidecar),
@@ -1207,20 +1268,125 @@ class SidecarProxyManager:
             candidate += 1
         return ports
 
+    def get_account_slot_info(self, account_id: int) -> dict | None:
+        """Return the active isolated slot metadata for ``account_id`` if alive."""
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                return None
+            aid = int(account_id)
+            slot_idx = self._account_slots.get(aid)
+            if slot_idx is None or not (0 <= int(slot_idx) < len(self._slot_ports)):
+                return None
+            port = int(self._slot_ports[slot_idx])
+            return {
+                "slot": int(slot_idx),
+                "port": port,
+                "proxy_url": f"http://127.0.0.1:{port}",
+                "node": self._slot_nodes.get(slot_idx, ""),
+            }
+
+    def _verify_group_selection(self, group_name: str, expected_node: str) -> tuple[bool, str]:
+        """Read back ``GET /proxies/{group_name}`` to verify Mihomo actually selected ``expected_node``."""
+        status, payload = self._ctrl_request("GET", f"/proxies/{group_name}", timeout=2.0)
+        if status == 204:
+            return True, ""
+        if status != 200 or not isinstance(payload, dict):
+            return False, f"代理组 {group_name} 回读核验失败 (HTTP {status})"
+        if "now" in payload:
+            actual = str(payload.get("now") or "").strip()
+            if actual != expected_node:
+                return (
+                    False,
+                    f"代理组 {group_name} 核验失败：期望 [{expected_node}]，内核实际为 [{actual or '空'}]",
+                )
+        return True, ""
+
+    def _force_reload_config(
+        self,
+        *,
+        raw_proxies: list[dict] | None = None,
+        node_summaries: list[dict] | None = None,
+    ) -> tuple[bool, list[dict]]:
+        """Rebuild the sidecar config from Clash YAMLs and hot-reload the running kernel."""
+        _, yaml_path, fresh_raw, fresh_summaries = self.extract_leaf_proxies()
+        proxies_to_write = raw_proxies if raw_proxies is not None else fresh_raw
+        summaries = node_summaries if node_summaries is not None else fresh_summaries
+        if not proxies_to_write:
+            return False, []
+        try:
+            config_path = self._write_config(proxies_to_write, self._last_hosts_map)
+        except Exception:
+            return False, summaries
+        reload_status, _ = self._ctrl_request(
+            "PUT",
+            "/configs?force=true",
+            {"path": str(config_path)},
+            timeout=2.5,
+        )
+        if reload_status not in (200, 204):
+            return False, summaries
+        self._loaded_yaml_sig = self._yaml_signature(yaml_path)
+        self._apply_active_or_default_node(summaries)
+        self._reapply_slot_nodes()
+        return True, summaries
+
+    def _put_group_with_reload(self, group_name: str, target_node: str) -> int:
+        status, _ = self._ctrl_request(
+            "PUT",
+            f"/proxies/{group_name}",
+            {"name": target_node},
+            timeout=2.5,
+        )
+        if status in (200, 204):
+            return status
+        # If the live kernel doesn't have the node yet (e.g., Clash Verge just
+        # updated a subscription), reload once if fresh extraction includes it.
+        if self._proc is not None and self._proc.poll() is None:
+            _, _, fresh_raw, fresh_summaries = self.extract_leaf_proxies()
+            if any(n.get("name") == target_node for n in fresh_summaries):
+                reloaded, _ = self._force_reload_config(
+                    raw_proxies=fresh_raw, node_summaries=fresh_summaries
+                )
+                if reloaded:
+                    retry_status, _ = self._ctrl_request(
+                        "PUT",
+                        f"/proxies/{group_name}",
+                        {"name": target_node},
+                        timeout=2.5,
+                    )
+                    return retry_status
+        return status
+
     def _reapply_slot_nodes(self) -> None:
         for slot_idx, node_name in list(self._slot_nodes.items()):
-            if node_name:
-                self._ctrl_request(
-                    "PUT",
-                    f"/proxies/KV_SLOT_{slot_idx}",
-                    {"name": node_name},
-                    timeout=2.0,
-                )
+            if not node_name:
+                continue
+            group_name = f"KV_SLOT_{slot_idx}"
+            status, _ = self._ctrl_request(
+                "PUT",
+                f"/proxies/{group_name}",
+                {"name": node_name},
+                timeout=2.0,
+            )
+            ok = status in (200, 204)
+            if ok:
+                ok, _ = self._verify_group_selection(group_name, node_name)
+            if not ok:
+                self._slot_nodes.pop(slot_idx, None)
+                self._close_slot_connections(slot_idx)
+                for aid, sidx in list(self._account_slots.items()):
+                    if sidx == slot_idx:
+                        self._account_slots.pop(aid, None)
 
     def _choose_slot_for_account(
-        self, node_name: str, account_id: int | None
+        self,
+        node_name: str,
+        account_id: int | None,
+        *,
+        active_account_ids: set[int] | None = None,
     ) -> int:
         total = max(1, len(self._slot_ports))
+        busy_ids = {int(a) for a in (active_account_ids or ())}
         if account_id is not None:
             aid = int(account_id)
             if aid in self._account_slots and 0 <= self._account_slots[aid] < total:
@@ -1229,14 +1395,23 @@ class SidecarProxyManager:
             for idx in range(total):
                 if idx not in assigned:
                     return idx
-        # Reuse a slot already pointed at the exact same node if available
-        for idx in range(total):
-            if self._slot_nodes.get(idx) == node_name:
-                return idx
-        # Otherwise pick an unused slot first, else LRU
-        for idx in range(total):
-            if idx not in self._slot_nodes:
-                return idx
+        # Reuse a slot already pointed at the exact same node if no account owns it (or account_id is None)
+        if account_id is None:
+            for idx in range(total):
+                if self._slot_nodes.get(idx) == node_name:
+                    return idx
+            # Pick an unused slot first
+            for idx in range(total):
+                if idx not in self._slot_nodes and idx not in self._account_slots.values():
+                    return idx
+        # When evicting an assigned slot, protect slots belonging to active browser profiles first.
+        if busy_ids:
+            slot_owners = {sidx: aid for aid, sidx in self._account_slots.items()}
+            idle_candidates = [
+                i for i in range(total) if slot_owners.get(i) not in busy_ids
+            ]
+            if idle_candidates:
+                return min(idle_candidates, key=lambda i: self._slot_last_used.get(i, 0.0))
         return min(range(total), key=lambda i: self._slot_last_used.get(i, 0.0))
 
     def _close_slot_connections(self, slot_idx: int) -> None:
@@ -1314,6 +1489,7 @@ class SidecarProxyManager:
         preflight_timeout: float = 6.0,
         isolate_slot: bool = False,
         account_id: int | None = None,
+        active_account_ids: set[int] | None = None,
     ) -> dict:
         with self._lock:
             started = self.ensure_started()
@@ -1324,26 +1500,50 @@ class SidecarProxyManager:
                     "error": started.get("error", "sidecar unavailable"),
                 }
 
-            if isolate_slot and self._slot_ports:
-                slot_idx = self._choose_slot_for_account(node_name, account_id)
+            target_node = str(node_name or "").strip()
+            if not target_node:
+                return {
+                    "ok": False,
+                    "switched": False,
+                    "error": "未指定目标代理节点名称",
+                }
+
+            if isolate_slot:
+                if not self._slot_ports:
+                    return {
+                        "ok": False,
+                        "switched": False,
+                        "error": "独立隔离代理槽位未初始化，已拒绝退回共享端口",
+                        "proxy_url": "",
+                    }
+                slot_idx = self._choose_slot_for_account(
+                    target_node, account_id, active_account_ids=active_account_ids
+                )
                 group_name = f"KV_SLOT_{slot_idx}"
                 prev_node = self._slot_nodes.get(slot_idx, "")
-                status, _ = self._ctrl_request(
-                    "PUT",
-                    f"/proxies/{group_name}",
-                    {"name": node_name},
-                    timeout=2.5,
-                )
+                status = self._put_group_with_reload(group_name, target_node)
                 if status not in (200, 204):
                     return {
                         "ok": False,
                         "switched": False,
-                        "error": f"独立代理内核未找到节点: {node_name}",
-                        "proxy_url": started["proxy_url"],
+                        "error": f"独立代理内核未找到节点: {target_node}",
+                        "proxy_url": "",
                     }
-                if prev_node and prev_node != node_name:
+                ok_verify, verify_err = self._verify_group_selection(group_name, target_node)
+                if not ok_verify:
                     self._close_slot_connections(slot_idx)
-                self._slot_nodes[slot_idx] = node_name
+                    self._slot_nodes.pop(slot_idx, None)
+                    if account_id is not None:
+                        self._account_slots.pop(int(account_id), None)
+                    return {
+                        "ok": False,
+                        "switched": False,
+                        "error": verify_err,
+                        "proxy_url": "",
+                    }
+                if prev_node and prev_node != target_node:
+                    self._close_slot_connections(slot_idx)
+                self._slot_nodes[slot_idx] = target_node
                 self._slot_last_used[slot_idx] = time.time()
                 if account_id is not None:
                     aid = int(account_id)
@@ -1356,7 +1556,8 @@ class SidecarProxyManager:
                 result = {
                     "ok": True,
                     "switched": True,
-                    "node": node_name,
+                    "verified": True,
+                    "node": target_node,
                     "slot": slot_idx,
                     "proxy_url": slot_url,
                     "groups": [group_name],
@@ -1373,28 +1574,33 @@ class SidecarProxyManager:
                     )
                 return result
 
-            status, _ = self._ctrl_request(
-                "PUT",
-                f"/proxies/{SIDECAR_GROUP_NAME}",
-                {"name": node_name},
-                timeout=2.5,
-            )
+            status = self._put_group_with_reload(SIDECAR_GROUP_NAME, target_node)
             if status not in (200, 204):
                 return {
                     "ok": False,
                     "switched": False,
-                    "error": f"独立代理内核未找到节点: {node_name}",
+                    "error": f"独立代理内核未找到节点: {target_node}",
                     "proxy_url": started["proxy_url"],
+                }
+            ok_verify, verify_err = self._verify_group_selection(SIDECAR_GROUP_NAME, target_node)
+            if not ok_verify:
+                self._close_shared_connections()
+                return {
+                    "ok": False,
+                    "switched": False,
+                    "error": verify_err,
+                    "proxy_url": "",
                 }
 
             # Drop only shared mixed-port connections so isolated account slots stay untouched.
             self._close_shared_connections()
 
-            self.active_node = node_name
+            self.active_node = target_node
             result = {
                 "ok": True,
                 "switched": True,
-                "node": node_name,
+                "verified": True,
+                "node": target_node,
                 "proxy_url": f"http://127.0.0.1:{self.proxy_port}",
                 "groups": [SIDECAR_GROUP_NAME],
             }
@@ -1409,6 +1615,39 @@ class SidecarProxyManager:
                     }
                 )
             return result
+
+    def verify_node_exit(
+        self,
+        node_name: str,
+        *,
+        account_id: int | None = None,
+        timeout: float = 8.0,
+    ) -> dict:
+        """Activate ``node_name`` in an isolated slot and probe its real exit IP/geo."""
+        target = str(node_name or "").strip()
+        if not target:
+            return {"ok": False, "node": "", "error": "未指定要检测的代理节点"}
+        sw = self.switch_node(target, isolate_slot=True, account_id=account_id)
+        if not sw.get("ok"):
+            return {
+                "ok": False,
+                "node": target,
+                "error": sw.get("error") or f"节点 [{target}] 切换失败",
+            }
+        from src.maintenance_service import probe_proxy_geo
+
+        geo = probe_proxy_geo(sw["proxy_url"], timeout=timeout)
+        expected_cc = expected_country_code_for_node(target)
+        probed_cc = str(geo.get("country_code") or "").strip().upper()
+        region_mismatch = bool(geo.get("ok") and expected_cc and probed_cc and expected_cc != probed_cc)
+        return {
+            **geo,
+            "node": target,
+            "slot": sw.get("slot"),
+            "proxy_url": sw["proxy_url"],
+            "expected_country_code": expected_cc,
+            "region_mismatch": region_mismatch,
+        }
 
     def stop(self) -> None:
         with self._lock:

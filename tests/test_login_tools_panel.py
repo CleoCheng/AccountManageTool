@@ -856,3 +856,89 @@ def test_hud_strip_applies_real_ws_ex_topmost_and_keeps_owned_browser_dialogs(tm
             assert is_window_topmost(real_strip.handle) is True
         finally:
             real_strip.dispose()
+
+
+def test_panel_geo_check_never_falls_back_to_shared_port_for_node_bound_account(
+    tmp_path: Path, monkeypatch
+):
+    import threading
+    from src import maintenance_service, sidecar_proxy
+
+    api = AccountApi(tmp_path / "data")
+    acc = api.save_account(
+        {
+            "account_type": "ChatGPT",
+            "account": "panel_bound@example.test",
+            "password": "pw",
+        }
+    )["account"]
+    api.db.bind_account_proxy_node(
+        acc["id"],
+        proxy_url="http://127.0.0.1:17899",
+        proxy_node="🇯🇵 日本高级 IEPL 专线 1",
+        locked=True,
+    )
+
+    monkeypatch.setitem(sys.modules, "System", SimpleNamespace(Action=lambda fn: fn))
+
+    probed_urls: list[str] = []
+    monkeypatch.setattr(
+        maintenance_service,
+        "probe_proxy_geo",
+        lambda proxy_url="", timeout=8.0: probed_urls.append(proxy_url) or {"ok": False, "error": "should_not_run"},
+    )
+    monkeypatch.setattr(
+        sidecar_proxy,
+        "get_sidecar_proxy_manager",
+        lambda: SimpleNamespace(get_account_slot_info=lambda _aid: None),
+    )
+
+    class _SyncThread:
+        def __init__(self, target=None, **_kw):
+            self._target = target
+
+        def start(self):
+            if self._target:
+                self._target()
+
+    monkeypatch.setattr(panel_module.threading, "Thread", _SyncThread)
+
+    geo_calls: list[tuple] = []
+    strip = SimpleNamespace(
+        form=SimpleNamespace(IsDisposed=False, InvokeRequired=False),
+        set_geo_status=lambda short_txt, tooltip_text="", is_warning=False: geo_calls.append(
+            (short_txt, tooltip_text, is_warning)
+        ),
+    )
+    panel = LoginToolsPanel(None, api.db.get_account, lambda: 0, api=api)
+    session = panel_module._BrowserSession(tmp_path / "acc_1", 0, runtime_proxy="")
+    panel._start_geo_check_async(acc["id"], session, strip)
+
+    # Must NEVER fall back to probing 17899 when bound node has no isolated slot!
+    assert probed_urls == []
+    assert geo_calls and geo_calls[0][2] is True
+    assert "未就绪" in geo_calls[0][0]
+
+    # When runtime_proxy IS the isolated slot and exit IP contradicts the node country, warn loudly.
+    geo_calls.clear()
+    monkeypatch.setattr(
+        maintenance_service,
+        "probe_proxy_geo",
+        lambda proxy_url="", timeout=8.0: probed_urls.append(proxy_url)
+        or {
+            "ok": True,
+            "ip": "198.87.105.172",
+            "country_code": "US",
+            "timezone": "America/Los_Angeles",
+            "locale": "en-US",
+            "accept_languages": "en-US,en;q=0.9",
+            "proxy_offset_hours": -8,
+            "host_offset_hours": 8,
+            "tz_mismatch": True,
+        },
+    )
+    session.runtime_proxy = "http://127.0.0.1:17904"
+    panel._start_geo_check_async(acc["id"], session, strip)
+    assert probed_urls == ["http://127.0.0.1:17904"]
+    assert geo_calls and geo_calls[0][2] is True
+    assert "US" in geo_calls[0][0] and "JP" in geo_calls[0][0]

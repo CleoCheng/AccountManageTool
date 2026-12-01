@@ -239,6 +239,63 @@ def test_antigravity_tier_and_filtering(tmp_path: Path):
     assert stats["antigravity"]["金色Pro"] == 1
 
 
+def test_custom_antigravity_tier_dict_lifecycle(tmp_path: Path):
+    db_file = tmp_path / "data" / "accounts.db"
+    svc = DatabaseService(db_file)
+
+    dict_res = svc.save_system_dict({
+        "dict_type": "antigravity_tier",
+        "dict_key": "Ultra",
+        "dict_label": "Ultra",
+        "sort_order": 5,
+    })
+    assert dict_res["ok"] is True
+    assert dict_res["dict"]["icon"] == "⚡"
+    assert dict_res["dict"]["color_class"] == "ultra"
+    ultra_dict_id = dict_res["dict"]["id"]
+
+    # Partial update omitting color_class/icon preserves existing Ultra styling
+    upd_dict = svc.save_system_dict({
+        "id": ultra_dict_id,
+        "dict_type": "antigravity_tier",
+        "dict_key": "Ultra",
+        "dict_label": "Ultra Pro",
+        "sort_order": 5,
+    })
+    assert upd_dict["ok"] is True
+    assert upd_dict["dict"]["color_class"] == "ultra"
+    assert upd_dict["dict"]["icon"] == "⚡"
+
+    a_ultra = svc.add_account({
+        "account_type": "Google",
+        "account": "ultra_user@gmail.com",
+        "password": "Password123!",
+        "antigravity_tier": "Ultra",
+    })
+    assert a_ultra["antigravity_tier"] == "Ultra"
+
+    a_free = svc.add_account({
+        "account_type": "Google",
+        "account": "free_other@gmail.com",
+        "password": "Password123!",
+    })
+    assert svc.set_antigravity_tier(a_free["id"], "Ultra")["antigravity_tier"] == "Ultra"
+    assert svc.update_account(a_free["id"], {"antigravity_tier": "蓝色Pro"})["antigravity_tier"] == "蓝色Pro"
+
+    ultra_list = svc.list_accounts(antigravity_tier="Ultra")
+    assert [a["account"] for a in ultra_list] == ["ultra_user@gmail.com"]
+    assert svc.list_accounts(antigravity_tier="无") == []
+
+    stats = svc.get_stats()
+    assert stats["antigravity"]["Ultra"] == 1
+    assert stats["antigravity"]["蓝色Pro"] == 1
+
+    blocked = svc.delete_system_dict(ultra_dict_id)
+    assert blocked["ok"] is False
+    assert svc.set_antigravity_tier(a_ultra["id"], "无")["antigravity_tier"] == "无"
+    assert svc.delete_system_dict(ultra_dict_id)["ok"] is True
+
+
 def test_device_tags_and_system_dicts(tmp_path: Path):
     db_file = tmp_path / "data" / "accounts.db"
     svc = DatabaseService(db_file)
@@ -697,3 +754,55 @@ def test_allocate_clean_node_and_search_like_escape_and_concurrent_writes(tmp_pa
         futs = [pool.submit(svc.allocate_clean_node_for_account, mid, nodes) for mid in mail_ids]
         assigned = [f.result(timeout=5) for f in futs]
     assert all(n in nodes for n in assigned)
+
+
+def test_sold_health_status_dict_filtering_and_warming(tmp_path: Path):
+    svc = DatabaseService(tmp_path / "data" / "accounts.db")
+
+    health_dicts = svc.list_system_dicts("health_status")
+    sold_dicts = [d for d in health_dicts if d["dict_key"] == "已售出"]
+    assert len(sold_dicts) == 1
+    assert sold_dicts[0]["is_system"] == 1
+    assert svc.delete_system_dict(sold_dicts[0]["id"])["ok"] is False
+
+    acc_chat = svc.add_account({
+        "account_type": "ChatGPT",
+        "account": "sold_chat@example.com",
+        "password": "Password123!",
+        "health_status": "已售出",
+    })
+    assert acc_chat["health_status"] == "已售出"
+    assert acc_chat["availability"] == "不可用"
+
+    acc_google = svc.add_account({
+        "account_type": "Google",
+        "account": "sold_google@gmail.com",
+        "password": "Password123!",
+    })
+    sold_google = svc.set_health_status(acc_google["id"], "已售出")
+    assert sold_google["health_status"] == "已售出"
+    assert sold_google["availability"] == "不可用"
+    assert sold_google["warming"]["label"] == "已售出"
+    assert "已售出" in sold_google["warming"]["hint"]
+
+    acc_avail = svc.add_account({
+        "account_type": "ChatGPT",
+        "account": "avail_chat@example.com",
+        "password": "Password123!",
+        "health_status": "可用",
+    })
+
+    assert [a["id"] for a in svc.list_accounts(health_status="已售出")] == [
+        acc_chat["id"],
+        acc_google["id"],
+    ]
+    assert [a["id"] for a in svc.list_accounts(health_status="可用")] == [acc_avail["id"]]
+    assert {a["id"] for a in svc.list_accounts(health_status="不可用")} == {
+        acc_chat["id"],
+        acc_google["id"],
+    }
+
+    stats = svc.get_stats()
+    assert stats["health"]["已售出"] == 2
+    assert stats["health"]["可用"] == 1
+    assert stats["health"]["不可用"] == 2

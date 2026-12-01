@@ -69,11 +69,13 @@ class LoginToolsPanel:
                 windows = self._windows.windows_for_profile(profile_dir)
                 if not launching and not windows:
                     raise RuntimeError("请先从 KeyVault 启动这个账号的浏览器。")
-                session = self._sessions.setdefault(
-                    account_id, _BrowserSession(profile_dir, 0, runtime_proxy=runtime_proxy)
-                )
-                if runtime_proxy:
+                session = self._sessions.get(account_id)
+                if session is None:
+                    session = _BrowserSession(profile_dir, 0, runtime_proxy=runtime_proxy)
+                    self._sessions[account_id] = session
+                elif runtime_proxy and (launching or runtime_proxy != session.runtime_proxy):
                     session.runtime_proxy = runtime_proxy
+                    session.geo_checked = False
                 session.dismissed.clear()
                 session.startup_deadline = time.monotonic() + 12 if launching else 0
                 self._last_active_account_id = int(account_id)
@@ -261,15 +263,16 @@ class LoginToolsPanel:
             self._refresh_account(strip, account)
             with self._sessions_lock:
                 session.strips[browser] = strip
-            if not session.geo_checked:
-                session.geo_checked = True
-                self._start_geo_check_async(account_id, session, strip)
         elif time.monotonic() - getattr(strip, "last_account_check", 0.0) >= 1:
             account = self._get_account(account_id)
             if account is None:
                 self._dismiss(session, browser)
                 return
             self._refresh_account(strip, account)
+
+        if not session.geo_checked:
+            session.geo_checked = True
+            self._start_geo_check_async(account_id, session, strip)
 
         if hasattr(strip, "restore_popups"):
             strip.restore_popups()
@@ -537,14 +540,65 @@ class LoginToolsPanel:
         def _worker():
             from System import Action
             from src.maintenance_service import probe_proxy_geo
+            from src.sidecar_proxy import expected_country_code_for_node, get_sidecar_proxy_manager
+
+            def _apply_geo_ui(short_txt: str, tip: str, is_warn: bool) -> None:
+                if getattr(strip.form, "IsDisposed", False):
+                    return
+
+                def _apply():
+                    if getattr(strip.form, "IsDisposed", False):
+                        return
+                    if hasattr(strip, "set_geo_status"):
+                        strip.set_geo_status(short_txt, tooltip_text=tip, is_warning=is_warn)
+
+                try:
+                    if getattr(strip.form, "InvokeRequired", False):
+                        strip.form.BeginInvoke(Action(_apply))
+                    else:
+                        _apply()
+                except Exception:
+                    pass
 
             acc = self._get_account(account_id)
             if not acc:
                 return
             fp = acc.get("fp_config") or {}
-            proxy = session.runtime_proxy or str(fp.get("proxy") or "").strip()
+            proxy_node = str(fp.get("proxy_node") or "").strip()
+            proxy = str(session.runtime_proxy or "").strip()
+            if not proxy and proxy_node:
+                slot_info = get_sidecar_proxy_manager().get_account_slot_info(account_id)
+                if slot_info and str(slot_info.get("proxy_url") or "").strip():
+                    proxy = str(slot_info["proxy_url"]).strip()
+                    session.runtime_proxy = proxy
+                else:
+                    _apply_geo_ui(
+                        "⚠️ 节点未就绪",
+                        (
+                            f"⚠️ 绑定节点 [{proxy_node}] 未获取到独立隔离槽位，\n"
+                            "为防止误测共享端口 (17899)，已跳过出口检测。\n"
+                            "请通过 KeyVault 重新启动浏览器或执行单账号测活。"
+                        ),
+                        True,
+                    )
+                    return
+            if not proxy:
+                proxy = str(fp.get("proxy") or "").strip()
+
             geo = probe_proxy_geo(proxy, timeout=6.0)
-            if not geo.get("ok") or strip.form.IsDisposed:
+            if getattr(strip.form, "IsDisposed", False):
+                return
+            if not geo.get("ok"):
+                _apply_geo_ui(
+                    "⚠️ 出口检测失败",
+                    (
+                        f"⚠️ 出口 IP 检测失败\n"
+                        f"• 绑定节点: {proxy_node or '未绑定'}\n"
+                        f"• 代理端口: {proxy or '直连'}\n"
+                        f"• 原因: {geo.get('error') or '连接超时'}"
+                    ),
+                    True,
+                )
                 return
             try:
                 updated = self._api.db.update_account_fp_geo_silent(account_id, geo, auto_apply_tz=True)
@@ -553,17 +607,31 @@ class LoginToolsPanel:
             except Exception:
                 pass
 
-            cc = geo.get("country_code") or ""
-            ip = geo.get("ip") or ""
-            tz = geo.get("timezone") or ""
+            cc = str(geo.get("country_code") or "").upper()
+            ip = str(geo.get("ip") or "")
+            tz = str(geo.get("timezone") or "")
+            expected_cc = expected_country_code_for_node(proxy_node)
+            region_mismatch = bool(expected_cc and cc and expected_cc != cc)
+            node_line = f"• 绑定节点: {proxy_node}\n" if proxy_node else ""
+            port_line = f"• 隔离端口: {proxy or '直连'}\n"
             p_off = geo.get("proxy_offset_hours")
             h_off = geo.get("host_offset_hours")
-            if geo.get("tz_mismatch") and p_off is not None and h_off is not None:
+            if region_mismatch:
+                short_txt = f"⚠️ 出口{cc}≠节点{expected_cc}"
+                tip = (
+                    f"⚠️ 出口地区与绑定节点不一致！\n"
+                    f"{node_line}{port_line}"
+                    f"• 期望地区: {expected_cc}\n"
+                    f"• 实测出口: {cc} {ip} ({tz})"
+                )
+                is_warn = True
+            elif geo.get("tz_mismatch") and p_off is not None and h_off is not None:
                 p_str = f"{p_off:+g}"
                 h_str = f"{h_off:+g}"
                 short_txt = f"⚠️ 时区差(代{p_str}/本{h_str})"
                 tip = (
                     f"⚠️ 时区偏差提醒：\n"
+                    f"{node_line}{port_line}"
                     f"• 代理出口: {cc} {ip} ({tz}, UTC{p_str})\n"
                     f"• 本机系统: UTC{h_str}\n"
                     f"Windows 原生 Chrome 网页会读取宿主机时区；高敏养号建议将系统时区切至代理地区或使用同区节点。"
@@ -571,21 +639,10 @@ class LoginToolsPanel:
                 is_warn = True
             else:
                 short_txt = f"🌐 {cc} {ip}".strip()
-                tip = f"出口 IP: {ip} ({cc}) | 时区: {tz}"
+                tip = f"出口 IP: {ip} ({cc}) | 时区: {tz}\n{node_line}{port_line}".strip()
                 is_warn = False
 
-            def _apply():
-                if strip.form.IsDisposed:
-                    return
-                strip.set_geo_status(short_txt, tooltip_text=tip, is_warning=is_warn)
-
-            try:
-                if strip.form.InvokeRequired:
-                    strip.form.BeginInvoke(Action(_apply))
-                else:
-                    _apply()
-            except Exception:
-                pass
+            _apply_geo_ui(short_txt, tip, is_warn)
 
         threading.Thread(target=_worker, name=f"kv-hud-geo-{account_id}", daemon=True).start()
 

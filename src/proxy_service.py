@@ -538,6 +538,7 @@ def activate_proxy_node(
     preflight: bool = False,
     isolate_slot: bool = False,
     account_id: int | None = None,
+    active_account_ids: set[int] | None = None,
 ) -> dict:
     """Switch KeyVault's dedicated sidecar selector (or isolated per-account slot) to ``node_name``."""
     if not node_name or not node_name.strip():
@@ -553,6 +554,8 @@ def activate_proxy_node(
             kwargs["isolate_slot"] = True
         if account_id is not None and "account_id" in params:
             kwargs["account_id"] = int(account_id)
+        if active_account_ids is not None and "active_account_ids" in params:
+            kwargs["active_account_ids"] = active_account_ids
     except (TypeError, ValueError):
         pass
     return manager.switch_node(node_name.strip(), **kwargs)

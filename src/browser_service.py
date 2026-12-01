@@ -2980,6 +2980,7 @@ def _get_platform_bookmarks(account_type: str, lang: str = "") -> list[tuple[str
             ("🆘 TOS 封禁申诉表", "https://forms.gle/hGzM9MEUv2azZsrb9"),
             ("💳 关闭支付资料", "https://payments.google.com/gp/w/home/reauthprompt?rtrp=/home/settings"),
             ("🚫 取消Pro订阅", hl("https://myaccount.google.com/deleteservices")),
+            ("💎 Google One · Ultra 优惠查询", "https://one.google.com/ai"),
             ("🌐 出口 IP 检测", "https://ipinfo.io/json"),
             ("🛡️ WebRTC 泄漏检测", "https://browserleaks.com/webrtc"),
         ]
@@ -3737,6 +3738,8 @@ def restore_or_sanitize_window_placement(
 
 _LAUNCHED_PIDS_LOCK = threading.Lock()
 _LAUNCHED_PIDS: dict[int, list[int]] = {}
+_ACTIVE_PROFILE_PROXIES_LOCK = threading.Lock()
+_ACTIVE_PROFILE_PROXIES: dict[tuple[str, int], dict] = {}
 
 
 def _record_launched_pid(account_id: int, pid: int) -> None:
@@ -3746,6 +3749,97 @@ def _record_launched_pid(account_id: int, pid: int) -> None:
         lst = _LAUNCHED_PIDS.setdefault(int(account_id), [])
         if pid not in lst:
             lst.append(pid)
+
+
+def _active_proxies_store_path(data_dir: Path) -> Path:
+    return Path(data_dir) / "runtime" / "active_browser_proxies.json"
+
+
+def _record_active_browser_proxy(
+    data_dir: Path,
+    account_id: int,
+    proxy_url: str,
+    proxy_node: str,
+    *,
+    pid: int = 0,
+) -> None:
+    aid = int(account_id)
+    base_key = str(Path(data_dir).resolve())
+    entry = {
+        "proxy": str(proxy_url or "").strip(),
+        "proxy_node": str(proxy_node or "").strip(),
+        "pid": int(pid or 0),
+        "updated_at": time.time(),
+    }
+    with _ACTIVE_PROFILE_PROXIES_LOCK:
+        _ACTIVE_PROFILE_PROXIES[(base_key, aid)] = entry
+        store_path = _active_proxies_store_path(data_dir)
+        try:
+            payload: dict = {}
+            if store_path.is_file():
+                loaded = json.loads(store_path.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(loaded, dict):
+                    payload = loaded
+            payload[str(aid)] = entry
+            store_path.parent.mkdir(parents=True, exist_ok=True)
+            store_path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+
+def _get_running_browser_proxy_info(
+    data_dir: Path, account_id: int, profile_dir: Path | None = None
+) -> dict | None:
+    aid = int(account_id)
+    base_key = str(Path(data_dir).resolve())
+    with _ACTIVE_PROFILE_PROXIES_LOCK:
+        cached = _ACTIVE_PROFILE_PROXIES.get((base_key, aid))
+        if isinstance(cached, dict):
+            return dict(cached)
+        store_path = _active_proxies_store_path(data_dir)
+        try:
+            if store_path.is_file():
+                loaded = json.loads(store_path.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(loaded, dict):
+                    row = loaded.get(str(aid))
+                    if isinstance(row, dict):
+                        _ACTIVE_PROFILE_PROXIES[(base_key, aid)] = dict(row)
+                        return dict(row)
+        except Exception:
+            pass
+    return None
+
+
+def _list_running_profile_account_ids(data_dir: Path) -> set[int]:
+    """Return account IDs under ``data_dir`` whose browser profile currently holds an active lock."""
+    candidates: set[int] = set()
+    base_path = Path(data_dir)
+    base_key = str(base_path.resolve())
+    with _LAUNCHED_PIDS_LOCK:
+        candidates.update(_LAUNCHED_PIDS.keys())
+    with _ACTIVE_PROFILE_PROXIES_LOCK:
+        for dkey, aid in _ACTIVE_PROFILE_PROXIES:
+            if dkey == base_key:
+                candidates.add(aid)
+        store_path = _active_proxies_store_path(base_path)
+        try:
+            if store_path.is_file():
+                loaded = json.loads(store_path.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(loaded, dict):
+                    for k in loaded:
+                        if str(k).isdigit():
+                            candidates.add(int(k))
+        except Exception:
+            pass
+    active: set[int] = set()
+    for aid in candidates:
+        pdir = base_path / "browsers" / f"acc_{aid}"
+        if pdir.exists() and _profile_has_active_lock(pdir):
+            active.add(aid)
+    return active
 
 
 def rescue_offscreen_browser_windows(account_id: int, profile_dir: Path | None = None) -> None:
@@ -4449,6 +4543,7 @@ def launch_isolated_browser(
             fp = {**fp, "proxy": proxy_url, "proxy_node": proxy_node}
             account = {**account, "fp_config": fp}
     elif proxy_node:
+        active_ids = _list_running_profile_account_ids(Path(data_dir))
         node_switch_res = _call_supported(
             activate_proxy_node,
             account.get("account_type", "ChatGPT"),
@@ -4456,14 +4551,15 @@ def launch_isolated_browser(
             proxy_node,
             isolate_slot=True,
             account_id=acc_id,
+            active_account_ids=active_ids,
         )
-        if not node_switch_res.get("ok") and not proxy_url:
+        if not node_switch_res.get("ok"):
             return {
                 "ok": False,
                 "error": node_switch_res.get("error")
-                or f"代理节点 [{proxy_node}] 切换失败且未配置备用代理，已阻止直连启动浏览器！",
+                or f"代理节点 [{proxy_node}] 激活失败，为防止走错出口已阻止启动浏览器！",
             }
-        if node_switch_res.get("ok") and str(node_switch_res.get("proxy_url") or "").strip():
+        if str(node_switch_res.get("proxy_url") or "").strip():
             proxy_url = str(node_switch_res["proxy_url"]).strip()
             fp = {**fp, "proxy": proxy_url}
             account = {**account, "fp_config": fp}
@@ -4489,6 +4585,21 @@ def launch_isolated_browser(
             launch_env["LC_ALL"] = launch_env["LANG"]
 
     profile_root = Path(data_dir) / "browsers" / f"acc_{acc_id}"
+    running_before_launch = _profile_has_active_lock(profile_root)
+    if running_before_launch and proxy_node and proxy_url:
+        prev_info = _get_running_browser_proxy_info(Path(data_dir), acc_id, profile_root)
+        prev_proxy = str((prev_info or {}).get("proxy") or "").strip()
+        if prev_proxy and prev_proxy != proxy_url:
+            return {
+                "ok": False,
+                "proxy_mismatch_running": True,
+                "error": (
+                    f"该账号浏览器正在旧代理端口 ({prev_proxy}) 运行，"
+                    f"无法直接切到新端口 ({proxy_url} · {proxy_node})。"
+                    "请先关闭该账号的浏览器窗口再重新启动！"
+                ),
+            }
+
     force_bounds = False
     launch_bounds: tuple[int, int, int, int] | None = None
     launch_target = target_url
@@ -4563,6 +4674,13 @@ def launch_isolated_browser(
             return {"ok": False, "error": f"浏览器启动后立即退出（退出码 {exit_code}）。"}
 
         proc_pid = getattr(browser_process, "pid", None)
+        _record_active_browser_proxy(
+            Path(data_dir),
+            acc_id,
+            proxy_url,
+            str(node_switch_res.get("node") or proxy_node),
+            pid=proc_pid if isinstance(proc_pid, int) else 0,
+        )
         if isinstance(proc_pid, int) and proc_pid > 0:
             _record_launched_pid(acc_id, proc_pid)
             if sys.platform == "win32":
@@ -4586,6 +4704,8 @@ def launch_isolated_browser(
             "profile_dir": str(profile_dir),
             "fp_config": fp,
             "runtime_proxy": proxy_url,
+            "active_proxy_node": str(node_switch_res.get("node") or proxy_node),
+            "proxy_slot": node_switch_res.get("slot"),
             "env_cfg": env_cfg,
             "node_switched": node_switch_res.get("switched", False),
             "engine": engine_name,
@@ -4672,6 +4792,15 @@ def _ensure_claude_proxy(account: dict, *, proxy_url: str, proxy_node: str) -> d
                 result["proxy_node"] = target_node
                 result["node_switch_res"] = switch
                 return result
+            if proxy_node:
+                return {
+                    "ok": False,
+                    "error": switch.get("error")
+                    or (
+                        f"Claude 独立代理端口 127.0.0.1:{sidecar_port or DEFAULT_SIDECAR_PROXY_PORT} "
+                        f"未启动或绑定节点 [{proxy_node}] 切换失败，已阻止启动浏览器"
+                    ),
+                }
 
         # Sidecar is unavailable: fall back to any live local Clash Verge
         # listener (e.g. the fixed AI-US port 7897) before giving up. A
@@ -4718,7 +4847,13 @@ def _ensure_claude_proxy(account: dict, *, proxy_url: str, proxy_node: str) -> d
             isolate_slot=True,
             account_id=acc_id,
         )
-        if switch.get("ok") and str(switch.get("proxy_url") or "").strip():
+        if not switch.get("ok"):
+            return {
+                "ok": False,
+                "error": switch.get("error")
+                or f"Claude 绑定节点 [{proxy_node}] 未启动或切换失败，已阻止启动浏览器",
+            }
+        if str(switch.get("proxy_url") or "").strip():
             result["proxy_url"] = str(switch["proxy_url"]).strip()
             result["node_switch_res"] = switch
 

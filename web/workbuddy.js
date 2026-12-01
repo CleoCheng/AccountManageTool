@@ -154,7 +154,7 @@ function renderWorkBuddyToolbar(visibleAccounts) {
   }
 
   const selectedItems = workbuddy.visible.filter(item => workbuddy.selected.has(item.id));
-  const pendingSelected = selectedItems.filter(item => item.account_type === "域名邮箱" && !isWorkBuddyCompleted(item));
+  const pendingSelected = selectedItems.filter(item => item.account_type === "域名邮箱" && !isWorkBuddyCompleted(item) && item.health_status !== "已售出");
 
   const start = document.getElementById("workbuddy-start");
   start.disabled = !pendingSelected.length || !!workbuddy.queue.current || workbuddy.busy;
@@ -209,7 +209,7 @@ function selectAllWorkBuddy(selected) {
 function quickSelectPendingWorkBuddy(limit = 2) {
   if (workbuddy.busy || workbuddy.queue.current) return;
   const candidates = workbuddy.visible.filter(
-    item => item.account_type === "域名邮箱" && !isWorkBuddyCompleted(item)
+    item => item.account_type === "域名邮箱" && !isWorkBuddyCompleted(item) && item.health_status !== "已售出"
   );
   // Prioritize in-progress accounts first so unfinished registrations finish first
   candidates.sort((a, b) => {
@@ -227,7 +227,7 @@ async function startWorkBuddyQueue() {
   if (workbuddy.busy || !workbuddy.selected.size) return;
   const selectedItems = workbuddy.visible.filter(item => workbuddy.selected.has(item.id));
   const pendingIds = selectedItems
-    .filter(item => item.account_type === "域名邮箱" && !isWorkBuddyCompleted(item))
+    .filter(item => item.account_type === "域名邮箱" && !isWorkBuddyCompleted(item) && item.health_status !== "已售出")
     .map(item => item.id);
   if (!pendingIds.length) {
     showToast("所选邮箱均已完成 WorkBuddy 注册，无需重复注册");

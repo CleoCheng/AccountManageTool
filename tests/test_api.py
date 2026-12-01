@@ -258,6 +258,45 @@ def test_api_antigravity_tier_lifecycle_and_dashboard_filter(tmp_path: Path):
     assert dash_all["stats"]["antigravity"]["蓝色Pro"] == 1
 
 
+def test_api_custom_antigravity_tier_ultra_lifecycle_and_filter(tmp_path: Path):
+    api = AccountApi(data_dir=tmp_path / "data")
+
+    saved_dict = api.save_system_dict({
+        "dict_type": "antigravity_tier",
+        "dict_key": "Ultra",
+        "dict_label": "Ultra",
+        "sort_order": 5,
+    })
+    assert saved_dict["ok"] is True
+
+    u1 = api.save_account({
+        "account_type": "Google",
+        "account": "ultra_one@gmail.com",
+        "password": "Password999",
+        "antigravity_tier": "Ultra",
+    })
+    assert u1["ok"] is True
+    assert u1["account"]["antigravity_tier"] == "Ultra"
+
+    u2 = api.save_account({
+        "account_type": "Google",
+        "account": "ultra_two@gmail.com",
+        "password": "Password888",
+    })["account"]
+    assert api.set_antigravity_tier(u2["id"], "Ultra")["account"]["antigravity_tier"] == "Ultra"
+    assert api.set_antigravity_tier(u2["id"], "无")["account"]["antigravity_tier"] == "无"
+
+    dash_ultra = api.get_dashboard(antigravity_tier="Ultra")
+    assert [a["account"] for a in dash_ultra["accounts"]] == ["ultra_one@gmail.com"]
+
+    dash_none = api.get_dashboard(antigravity_tier="无")
+    assert [a["account"] for a in dash_none["accounts"]] == ["ultra_two@gmail.com"]
+
+    dash_all = api.get_dashboard(antigravity_tier="All")
+    assert dash_all["stats"]["antigravity"]["Ultra"] == 1
+    assert dash_all["stats"]["antigravity"]["无"] == 1
+
+
 def test_api_dict_and_device_management(tmp_path: Path):
     data_dir = tmp_path / "data"
     api = AccountApi(data_dir=data_dir)
@@ -1153,3 +1192,238 @@ def test_oauth_loopback_escapes_html_preempts_and_adds_hl(monkeypatch):
         assert "&lt;script&gt;" in body
     finally:
         mgr.shutdown()
+
+
+def test_sold_status_blocks_browser_launch_oauth_and_url_dispatch(tmp_path: Path, monkeypatch):
+    import src.api as api_module
+    import src.browser_service as bs
+
+    api = AccountApi(data_dir=tmp_path / "data")
+    chat = api.save_account({"account_type": "ChatGPT", "account": "sold_chat@example.com", "password": "pw"})["account"]
+    google_sold = api.save_account({"account_type": "Google", "account": "sold_google@gmail.com", "password": "pw"})["account"]
+    google_ok = api.save_account({"account_type": "Google", "account": "ok_google@gmail.com", "password": "pw"})["account"]
+    domain_mail = _domain_email(api, "sold_mail@staff.example")
+
+    assert api.set_health_status(chat["id"], "已售出")["ok"] is True
+    assert api.set_health_status(google_sold["id"], "已售出")["ok"] is True
+    assert api.set_health_status(domain_mail["id"], "已售出")["ok"] is True
+
+    dash_sold = api.get_dashboard(health_status="已售出")
+    assert {a["id"] for a in dash_sold["accounts"]} == {chat["id"], google_sold["id"], domain_mail["id"]}
+    assert dash_sold["stats"]["health"]["已售出"] == 3
+
+    launch_calls: list[int] = []
+    monkeypatch.setattr(
+        bs,
+        "launch_isolated_browser",
+        lambda _data_dir, account, **_kwargs: launch_calls.append(int(account["id"])) or {"ok": True},
+    )
+    monkeypatch.setattr(
+        api,
+        "allocate_node_for_domain_email",
+        lambda _aid: (_ for _ in ()).throw(AssertionError("sold domain email must not allocate node")),
+    )
+
+    res_chat = api.launch_browser(chat["id"])
+    assert res_chat["ok"] is False and "已售出" in res_chat["error"]
+    res_mail = api.launch_browser(domain_mail["id"])
+    assert res_mail["ok"] is False and "已售出" in res_mail["error"]
+    res_oauth = api.start_builtin_oauth(google_sold["id"])
+    assert res_oauth["ok"] is False and "已售出" in res_oauth["error"]
+    assert launch_calls == []
+    assert api.db.get_account(chat["id"])["browser_open_count"] == 0
+
+    class _PanelStub:
+        def get_active_or_last_account_id(self):
+            return google_sold["id"]
+
+    api._login_tools_panel = _PanelStub()
+    forwarded: list[str] = []
+    monkeypatch.setattr(api_module, "forward_to_original_browser", lambda u: forwarded.append(u) or True)
+
+    # Active panel points to a sold Google account -> must skip it and pick the non-sold Google account
+    res_dispatch = api.handle_dispatched_url("https://accounts.google.com/v3/signin/continue?plt=1")
+    assert res_dispatch["ok"] is True
+    assert res_dispatch["dispatched_account_id"] == google_ok["id"]
+    assert launch_calls == [google_ok["id"]]
+
+    # When all accounts are sold, fallback must forward to the original browser instead of launching any sold account
+    launch_calls.clear()
+    assert api.set_health_status(google_ok["id"], "已售出")["ok"] is True
+    res_forwarded = api.handle_dispatched_url("https://accounts.google.com/v3/signin/continue?plt=2")
+    assert res_forwarded["ok"] is True and res_forwarded["forwarded"] is True
+    assert launch_calls == []
+    assert forwarded == ["https://accounts.google.com/v3/signin/continue?plt=2"]
+
+    # Restoring status back to 可用 allows launching again
+    assert api.set_health_status(chat["id"], "可用")["ok"] is True
+    assert api.launch_browser(chat["id"])["ok"] is True
+    assert launch_calls == [chat["id"]]
+
+
+def test_probe_account_proxy_geo_activates_bound_node_isolated_slot(tmp_path: Path, monkeypatch):
+    import src.api as api_module
+
+    api = AccountApi(data_dir=tmp_path / "data")
+    acc = _domain_email(api, "jp_probe@staff.example")
+    api.db.bind_account_proxy_node(
+        acc["id"],
+        proxy_url="http://127.0.0.1:17899",
+        proxy_node="🇯🇵 日本高级 IEPL 专线 1",
+        locked=True,
+    )
+
+    probed_proxies: list[str] = []
+    switch_calls: list[tuple] = []
+
+    def fake_activate(account_type, proxy_url, node_name, **kwargs):
+        switch_calls.append((account_type, proxy_url, node_name, kwargs))
+        return {
+            "ok": True,
+            "switched": True,
+            "node": node_name,
+            "slot": 4,
+            "proxy_url": "http://127.0.0.1:17904",
+        }
+
+    def fake_probe(proxy_url, timeout=8.0):
+        probed_proxies.append(proxy_url)
+        return {
+            "ok": True,
+            "ip": "206.83.106.29",
+            "country_code": "JP",
+            "country": "Japan",
+            "city": "Tokyo",
+            "timezone": "Asia/Tokyo",
+            "locale": "en-US",
+            "accept_languages": "en-US,en;q=0.9",
+            "antigravity_supported": True,
+            "host_offset_hours": 8,
+            "proxy_offset_hours": 9,
+            "tz_mismatch": True,
+            "warning": "",
+        }
+
+    monkeypatch.setattr(api_module, "activate_proxy_node", fake_activate)
+    monkeypatch.setattr(api_module, "probe_proxy_geo", fake_probe)
+
+    res = api.probe_account_proxy_geo(acc["id"], auto_apply_tz=True)
+    assert res["ok"] is True
+    assert switch_calls[0][2] == "🇯🇵 日本高级 IEPL 专线 1"
+    assert switch_calls[0][3]["isolate_slot"] is True
+    assert switch_calls[0][3]["account_id"] == acc["id"]
+    # Must probe the isolated slot URL (17904), never shared 17899!
+    assert probed_proxies == ["http://127.0.0.1:17904"]
+    assert res["region_mismatch"] is False
+    assert res["account"]["fp_config"]["timezone"] == "Asia/Tokyo"
+
+    # When bound node activation fails, probe must fail loudly rather than probing 17899.
+    probed_proxies.clear()
+    monkeypatch.setattr(
+        api_module,
+        "activate_proxy_node",
+        lambda *a, **kw: {"ok": False, "error": "node missing"},
+    )
+    failed = api.probe_account_proxy_geo(acc["id"], auto_apply_tz=True)
+    assert failed["ok"] is False
+    assert "node missing" in failed["error"]
+    assert probed_proxies == []
+
+
+def test_bind_account_proxy_node_clears_stale_geo_on_node_change(tmp_path: Path):
+    api = AccountApi(data_dir=tmp_path / "data")
+    acc = _domain_email(api, "rebind@staff.example")
+    api.db.bind_account_proxy_node(acc["id"], "http://127.0.0.1:17899", "US | Old", locked=False)
+    api.db.update_account_fp_geo_silent(
+        acc["id"],
+        {
+            "ip": "198.87.105.172",
+            "country_code": "US",
+            "timezone": "America/Los_Angeles",
+            "locale": "en-US",
+            "accept_languages": "en-US,en;q=0.9",
+        },
+        auto_apply_tz=True,
+    )
+    assert api.db.get_account(acc["id"])["fp_config"]["last_exit_ip"] == "198.87.105.172 (US)"
+
+    rebound = api.db.bind_account_proxy_node(
+        acc["id"],
+        "http://127.0.0.1:17899",
+        "🇯🇵 日本高级 IEPL 专线 1",
+        locked=True,
+    )
+    assert rebound["ok"] is True
+    fp = rebound["account"]["fp_config"]
+    assert fp["proxy_node"] == "🇯🇵 日本高级 IEPL 专线 1"
+    assert fp["last_exit_ip"] == ""
+    assert fp["exit_country_code"] == ""
+    assert fp["timezone"] == ""
+
+
+def test_verify_proxy_node_api_returns_verified_exit_and_mismatch_flag(tmp_path: Path, monkeypatch):
+    import src.api as api_module
+
+    api = AccountApi(data_dir=tmp_path / "data")
+
+    class _StubMgr:
+        def verify_node_exit(self, node_name, account_id=None, timeout=8.0):
+            return {
+                "ok": True,
+                "node": node_name,
+                "slot": 2,
+                "proxy_url": "http://127.0.0.1:17902",
+                "ip": "198.87.105.172",
+                "country_code": "US",
+                "expected_country_code": "JP",
+                "region_mismatch": True,
+            }
+
+    monkeypatch.setattr(api_module, "get_sidecar_proxy_manager", lambda: _StubMgr())
+    res = api.verify_proxy_node("🇯🇵 日本高级 IEPL 专线 1", account_id=70)
+    assert res["ok"] is True
+    assert res["region_mismatch"] is True
+    assert "期望地区 JP" in res["warning"]
+    assert api.verify_proxy_node("")["ok"] is False
+
+
+def test_probe_proxy_geo_falls_back_to_ip_api_when_primary_endpoints_fail(monkeypatch):
+    import io
+    import json
+    import urllib.error
+    from src import maintenance_service as ms
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _FakeOpener:
+        def open(self, req, timeout=None):
+            url = req.full_url
+            if "ipwho.is" in url:
+                raise urllib.error.URLError("SSLEOFError")
+            if "ipinfo.io" in url:
+                raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+            if "ip-api.com" in url:
+                payload = {
+                    "status": "success",
+                    "country": "Japan",
+                    "countryCode": "JP",
+                    "city": "Tokyo",
+                    "timezone": "Asia/Tokyo",
+                    "offset": 32400,
+                    "query": "206.83.106.29",
+                }
+                return _FakeResp(json.dumps(payload).encode("utf-8"))
+            raise AssertionError(f"Unexpected geo URL: {url}")
+
+    monkeypatch.setattr(ms, "_build_urllib_opener", lambda _proxy="": _FakeOpener())
+    geo = ms.probe_proxy_geo("http://127.0.0.1:17900")
+    assert geo["ok"] is True
+    assert geo["ip"] == "206.83.106.29"
+    assert geo["country_code"] == "JP"
+    assert geo["timezone"] == "Asia/Tokyo"
+    assert geo["proxy_offset_hours"] == 9.0

@@ -107,7 +107,8 @@ body {
 .login-tools[hidden],
 #qc-google-review[hidden],
 #qc-google-confirm-label[hidden],
-.top-actions .btn[hidden] {
+.top-actions .btn[hidden],
+.btn[hidden] {
   display: none;
 }
 
@@ -549,6 +550,10 @@ button.stat-pill {
 
 .dot-unavailable {
   background-color: #94a3b8;
+}
+
+.dot-sold {
+  background-color: #ec4899;
 }
 
 .top-actions {
@@ -1265,6 +1270,84 @@ select.health-filter-select option {
   color: var(--text-primary);
   font-size: 12.5px;
   outline: none;
+}
+
+.node-source-tabs {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.source-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.source-tab:focus-visible,
+.region-tab:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 1px;
+}
+
+.source-tab.active {
+  background: rgba(59, 130, 246, 0.16);
+  border-color: var(--accent-primary);
+  color: var(--text-primary);
+}
+
+.source-count {
+  font-size: 10.5px;
+  opacity: 0.78;
+  font-family: "Cascadia Mono", "Consolas", monospace;
+}
+
+.node-source-tag {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  border: 1px solid var(--border-color);
+  color: var(--text-secondary);
+  max-width: 78px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.node-verify-banner {
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.node-verify-banner.is-ok {
+  border-color: rgba(16, 185, 129, 0.5);
+  background: rgba(16, 185, 129, 0.1);
+}
+
+.node-verify-banner.is-warn {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.node-verify-banner.is-err {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.12);
 }
 
 .node-region-tabs {
@@ -2268,6 +2351,11 @@ select.health-filter-select option {
   opacity: 0.88;
 }
 
+.u-card.health-border-sold {
+  border-left: 3px solid #ec4899;
+  opacity: 0.88;
+}
+
 /* 1-Click Quick Health Status Dropdown */
 .u-health-dropdown {
   position: relative;
@@ -2328,6 +2416,18 @@ select.health-filter-select option {
   background: rgba(148, 163, 184, 0.13);
   color: #94a3b8;
   border-color: rgba(148, 163, 184, 0.3);
+}
+
+.u-health-btn.health-sold {
+  background: rgba(236, 72, 153, 0.14);
+  color: #f472b6;
+  border-color: rgba(236, 72, 153, 0.35);
+}
+
+[data-theme="light"] .u-health-btn.health-sold {
+  background: rgba(219, 39, 119, 0.1);
+  color: #be185d;
+  border-color: rgba(219, 39, 119, 0.3);
 }
 
 .health-arrow {
@@ -2550,6 +2650,18 @@ select.health-filter-select option {
   color: #94a3b8;
 }
 
+.type-radio input:checked ~ .pill-sold {
+  border-color: #ec4899;
+  background: rgba(236, 72, 153, 0.12);
+  color: #f472b6;
+}
+
+[data-theme="light"] .type-radio input:checked ~ .pill-sold {
+  border-color: #db2777;
+  background: rgba(219, 39, 119, 0.1);
+  color: #be185d;
+}
+
 /* ============================================================
    RESPONSIVE TOPBAR & STICKY NAV ADAPTATION
    ============================================================ */
@@ -2607,6 +2719,16 @@ select.health-filter-select option {
   box-shadow: 0 0 6px rgba(251, 191, 36, 0.75);
 }
 
+.dot-ag-ultra {
+  background-color: #c084fc;
+  box-shadow: 0 0 6px rgba(192, 132, 252, 0.8);
+}
+
+.dot-ag-custom {
+  background-color: #2dd4bf;
+  box-shadow: 0 0 6px rgba(45, 212, 191, 0.75);
+}
+
 /* Homepage Toolbar Antigravity Select Menu Friendly Backgrounds */
 .ag-filter-select.ag-select-blue {
   background-color: rgba(37, 99, 235, 0.22);
@@ -2634,6 +2756,32 @@ select.health-filter-select option {
   color: #b45309;
 }
 
+.ag-filter-select.ag-select-ultra {
+  background-color: rgba(147, 51, 234, 0.22);
+  border-color: rgba(192, 132, 252, 0.65);
+  color: #e9d5ff;
+  box-shadow: 0 0 12px -2px rgba(168, 85, 247, 0.28);
+}
+
+[data-theme="light"] .ag-filter-select.ag-select-ultra {
+  background-color: #f3e8ff;
+  border-color: #9333ea;
+  color: #6b21a8;
+}
+
+.ag-filter-select.ag-select-custom {
+  background-color: rgba(13, 148, 136, 0.22);
+  border-color: rgba(45, 212, 191, 0.65);
+  color: #99f6e4;
+  box-shadow: 0 0 12px -2px rgba(20, 184, 166, 0.28);
+}
+
+[data-theme="light"] .ag-filter-select.ag-select-custom {
+  background-color: #ccfbf1;
+  border-color: #0d9488;
+  color: #115e59;
+}
+
 /* Card & Table Antigravity Dropdown Button & Popover Menu */
 .u-ag-dropdown {
   position: relative;
@@ -2655,6 +2803,11 @@ select.health-filter-select option {
   transition: all 0.14s ease;
   user-select: none;
   white-space: nowrap;
+}
+
+.ag-btn-icon {
+  line-height: 1;
+  font-size: 11px;
 }
 
 .u-ag-btn:hover {
@@ -2703,6 +2856,36 @@ select.health-filter-select option {
   border-color: #f59e0b;
   color: #92400e;
   box-shadow: 0 2px 8px -2px rgba(245, 158, 11, 0.25);
+}
+
+/* 4. Ultra 紫色主题 */
+.u-ag-btn.ag-ultra {
+  background: linear-gradient(135deg, rgba(126, 34, 206, 0.42) 0%, rgba(168, 85, 247, 0.28) 100%);
+  border-color: rgba(192, 132, 252, 0.65);
+  color: #f3e8ff;
+  box-shadow: 0 2px 10px -2px rgba(168, 85, 247, 0.35);
+}
+
+[data-theme="light"] .u-ag-btn.ag-ultra {
+  background: linear-gradient(135deg, #f3e8ff 0%, #e9d5ff 100%);
+  border-color: #9333ea;
+  color: #6b21a8;
+  box-shadow: 0 2px 8px -2px rgba(147, 51, 234, 0.25);
+}
+
+/* 5. 自定义 Pro 选项主题 */
+.u-ag-btn.ag-custom {
+  background: linear-gradient(135deg, rgba(13, 148, 136, 0.38) 0%, rgba(45, 212, 191, 0.25) 100%);
+  border-color: rgba(45, 212, 191, 0.6);
+  color: #ccfbf1;
+  box-shadow: 0 2px 10px -2px rgba(20, 184, 166, 0.3);
+}
+
+[data-theme="light"] .u-ag-btn.ag-custom {
+  background: linear-gradient(135deg, #ccfbf1 0%, #99f6e4 100%);
+  border-color: #0d9488;
+  color: #115e59;
+  box-shadow: 0 2px 8px -2px rgba(13, 148, 136, 0.25);
 }
 
 /* Antigravity Popover Menu */
@@ -2794,6 +2977,56 @@ select.health-filter-select option {
 [data-theme="light"] .ag-opt.opt-gold.active {
   background: #fef3c7;
   border-color: #f59e0b;
+}
+
+.ag-opt.opt-ultra {
+  background: rgba(147, 51, 234, 0.16);
+  color: #d8b4fe;
+  border-color: rgba(192, 132, 252, 0.28);
+}
+
+.ag-opt.opt-ultra:hover,
+.ag-opt.opt-ultra.active {
+  background: rgba(147, 51, 234, 0.32);
+  border-color: rgba(192, 132, 252, 0.65);
+  color: #f3e8ff;
+}
+
+[data-theme="light"] .ag-opt.opt-ultra {
+  background: #faf5ff;
+  color: #6b21a8;
+  border-color: #e9d5ff;
+}
+
+[data-theme="light"] .ag-opt.opt-ultra:hover,
+[data-theme="light"] .ag-opt.opt-ultra.active {
+  background: #f3e8ff;
+  border-color: #9333ea;
+}
+
+.ag-opt.opt-custom {
+  background: rgba(13, 148, 136, 0.15);
+  color: #5eead4;
+  border-color: rgba(45, 212, 191, 0.25);
+}
+
+.ag-opt.opt-custom:hover,
+.ag-opt.opt-custom.active {
+  background: rgba(13, 148, 136, 0.3);
+  border-color: rgba(45, 212, 191, 0.65);
+  color: #ccfbf1;
+}
+
+[data-theme="light"] .ag-opt.opt-custom {
+  background: #f0fdfa;
+  color: #115e59;
+  border-color: #99f6e4;
+}
+
+[data-theme="light"] .ag-opt.opt-custom:hover,
+[data-theme="light"] .ag-opt.opt-custom.active {
+  background: #ccfbf1;
+  border-color: #0d9488;
 }
 
 /* Homepage Card & Table Row Friendly Background Color Themes */
@@ -2895,6 +3128,72 @@ select.health-filter-select option {
   background: #fffbeb;
 }
 
+.u-card.ag-card-ultra {
+  background: linear-gradient(145deg, rgba(107, 33, 168, 0.26) 0%, rgba(168, 85, 247, 0.09) 48%, var(--bg-surface) 100%);
+  border-color: rgba(192, 132, 252, 0.42);
+  box-shadow: 0 4px 20px -2px rgba(147, 51, 234, 0.2);
+}
+
+.u-card.ag-card-ultra:hover {
+  border-color: rgba(192, 132, 252, 0.68);
+}
+
+.u-card.ag-card-ultra .u-action-bar {
+  background: rgba(15, 23, 42, 0.55);
+  border-color: rgba(192, 132, 252, 0.26);
+}
+
+[data-theme="light"] .u-card.ag-card-ultra {
+  background: linear-gradient(145deg, #faf5ff 0%, #f3e8ff 45%, #ffffff 100%);
+  border-color: #d8b4fe;
+}
+
+[data-theme="light"] .u-card.ag-card-ultra .u-action-bar {
+  background: rgba(250, 245, 255, 0.85);
+  border-color: #e9d5ff;
+}
+
+.u-table tbody tr.ag-row-ultra {
+  background: rgba(147, 51, 234, 0.11);
+}
+
+[data-theme="light"] .u-table tbody tr.ag-row-ultra {
+  background: #faf5ff;
+}
+
+.u-card.ag-card-custom {
+  background: linear-gradient(145deg, rgba(15, 118, 110, 0.24) 0%, rgba(45, 212, 191, 0.08) 48%, var(--bg-surface) 100%);
+  border-color: rgba(45, 212, 191, 0.38);
+  box-shadow: 0 4px 20px -2px rgba(13, 148, 136, 0.18);
+}
+
+.u-card.ag-card-custom:hover {
+  border-color: rgba(45, 212, 191, 0.65);
+}
+
+.u-card.ag-card-custom .u-action-bar {
+  background: rgba(15, 23, 42, 0.55);
+  border-color: rgba(45, 212, 191, 0.24);
+}
+
+[data-theme="light"] .u-card.ag-card-custom {
+  background: linear-gradient(145deg, #f0fdfa 0%, #ccfbf1 45%, #ffffff 100%);
+  border-color: #5eead4;
+}
+
+[data-theme="light"] .u-card.ag-card-custom .u-action-bar {
+  background: rgba(240, 253, 250, 0.85);
+  border-color: #99f6e4;
+}
+
+.u-table tbody tr.ag-row-custom {
+  background: rgba(13, 148, 136, 0.1);
+}
+
+[data-theme="light"] .u-table tbody tr.ag-row-custom {
+  background: #f0fdfa;
+}
+
 /* Modal Antigravity Radio Pills */
 .type-radio input:checked ~ .pill-ag-none {
   border-color: #94a3b8;
@@ -2926,6 +3225,32 @@ select.health-filter-select option {
   border-color: #f59e0b;
   background: #fef3c7;
   color: #b45309;
+}
+
+.type-radio input:checked ~ .pill-ag-ultra {
+  border-color: #c084fc;
+  background: linear-gradient(135deg, rgba(147, 51, 234, 0.3) 0%, rgba(168, 85, 247, 0.2) 100%);
+  color: #e9d5ff;
+  box-shadow: 0 2px 10px -2px rgba(168, 85, 247, 0.25);
+}
+
+[data-theme="light"] .type-radio input:checked ~ .pill-ag-ultra {
+  border-color: #9333ea;
+  background: #f3e8ff;
+  color: #6b21a8;
+}
+
+.type-radio input:checked ~ .pill-ag-custom {
+  border-color: #2dd4bf;
+  background: linear-gradient(135deg, rgba(13, 148, 136, 0.28) 0%, rgba(45, 212, 191, 0.2) 100%);
+  color: #99f6e4;
+  box-shadow: 0 2px 10px -2px rgba(20, 184, 166, 0.25);
+}
+
+[data-theme="light"] .type-radio input:checked ~ .pill-ag-custom {
+  border-color: #0d9488;
+  background: #ccfbf1;
+  color: #115e59;
 }
 
 /* ============================================================
@@ -3985,6 +4310,32 @@ body.light-theme .c-option-check {
   background-color: #fef3c7 !important;
   border-color: #f59e0b !important;
   color: #b45309 !important;
+}
+
+.c-select-container.ag-select-ultra .c-select-trigger {
+  background-color: rgba(147, 51, 234, 0.22) !important;
+  border-color: rgba(192, 132, 252, 0.65) !important;
+  color: #e9d5ff !important;
+  box-shadow: 0 0 12px -2px rgba(168, 85, 247, 0.28) !important;
+}
+
+[data-theme="light"] .c-select-container.ag-select-ultra .c-select-trigger {
+  background-color: #f3e8ff !important;
+  border-color: #9333ea !important;
+  color: #6b21a8 !important;
+}
+
+.c-select-container.ag-select-custom .c-select-trigger {
+  background-color: rgba(13, 148, 136, 0.22) !important;
+  border-color: rgba(45, 212, 191, 0.65) !important;
+  color: #99f6e4 !important;
+  box-shadow: 0 0 12px -2px rgba(20, 184, 166, 0.28) !important;
+}
+
+[data-theme="light"] .c-select-container.ag-select-custom .c-select-trigger {
+  background-color: #ccfbf1 !important;
+  border-color: #0d9488 !important;
+  color: #115e59 !important;
 }
 
 /* Ensure popovers and custom selects float above sibling rows */

@@ -511,6 +511,10 @@ def probe_proxy_geo(proxy_url: str = "", timeout: float = 8.0) -> dict:
     endpoints = [
         ("https://ipwho.is/", "ipwhois"),
         ("https://ipinfo.io/json", "ipinfo"),
+        (
+            "http://ip-api.com/json/?fields=status,message,country,countryCode,city,timezone,offset,query",
+            "ipapi",
+        ),
     ]
     last_err = ""
     for url, kind in endpoints:
@@ -521,16 +525,29 @@ def probe_proxy_geo(proxy_url: str = "", timeout: float = 8.0) -> dict:
             if kind == "ipwhois" and data.get("success") is False:
                 last_err = str(data.get("message") or "ipwho.is failed")
                 continue
-            cc = str(data.get("country_code") or data.get("country") or "").upper()
-            tz = ""
-            tz_offset_secs = None
-            if isinstance(data.get("timezone"), dict):
-                tz = str(data["timezone"].get("id") or "")
-                raw_off = data["timezone"].get("offset")
-                if isinstance(raw_off, (int, float)):
-                    tz_offset_secs = int(raw_off)
-            else:
+            if kind == "ipapi":
+                if data.get("status") == "fail":
+                    last_err = str(data.get("message") or "ip-api.com failed")
+                    continue
+                cc = str(data.get("countryCode") or "").upper()
+                ip_val = str(data.get("query") or "")
+                country_val = str(data.get("country") or cc)
                 tz = str(data.get("timezone") or "")
+                raw_off = data.get("offset")
+                tz_offset_secs = int(raw_off) if isinstance(raw_off, (int, float)) else None
+            else:
+                cc = str(data.get("country_code") or data.get("country") or "").upper()
+                ip_val = str(data.get("ip") or "")
+                country_val = str(data.get("country") if kind == "ipwhois" else cc)
+                tz = ""
+                tz_offset_secs = None
+                if isinstance(data.get("timezone"), dict):
+                    tz = str(data["timezone"].get("id") or "")
+                    raw_off = data["timezone"].get("offset")
+                    if isinstance(raw_off, (int, float)):
+                        tz_offset_secs = int(raw_off)
+                else:
+                    tz = str(data.get("timezone") or "")
             defaults = COUNTRY_TIMEZONE_DEFAULTS.get(cc, ("", "en-US", "en-US,en;q=0.9"))
             if not tz:
                 tz = defaults[0]
@@ -538,9 +555,9 @@ def probe_proxy_geo(proxy_url: str = "", timeout: float = 8.0) -> dict:
             tz_cmp = compare_host_timezone(tz, tz_offset_secs)
             return {
                 "ok": True,
-                "ip": str(data.get("ip") or ""),
+                "ip": ip_val,
                 "country_code": cc,
-                "country": str(data.get("country") if kind == "ipwhois" else cc),
+                "country": country_val,
                 "city": str(data.get("city") or ""),
                 "timezone": tz,
                 "locale": defaults[1],

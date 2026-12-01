@@ -20,7 +20,7 @@ from src.totp_service import (
 )
 
 
-VALID_HEALTH_STATUSES = ["可用", "不可用", "封号", "人机", "短信", "验证"]
+VALID_HEALTH_STATUSES = ["可用", "不可用", "封号", "人机", "短信", "验证", "已售出"]
 AVAILABILITY_STATES = ("可用", "不可用", "未核对")
 HEALTH_CHALLENGES = ("人机", "短信", "验证")
 MAILBOX_REGISTRATION_STATES = ("未完成", "进行中", "已完成")
@@ -40,6 +40,18 @@ ACCOUNT_CUSTOM_EDIT_FIELDS = {
 SENSITIVE_HISTORY_FIELD = re.compile(r"password|secret|token|api[_-]?key|credential|proxy|密码|密钥|令牌", re.I)
 VALID_ANTIGRAVITY_TIERS = ["无", "蓝色Pro", "金色Pro", "蓝色背景色Pro", "金色背景色Pro"]
 VALID_DEVICE_TAGS = ["主机", "iPhone", "Pad"]
+
+
+def _normalize_antigravity_tier(raw: str | None) -> str:
+    """Normalize legacy Pro aliases while preserving custom dictionary keys."""
+    val = (raw or "").strip()
+    if not val or val == "无":
+        return "无"
+    if val in ("蓝色Pro", "蓝色背景色Pro", "蓝Pro"):
+        return "蓝色Pro"
+    if val in ("金色Pro", "金色背景色Pro", "金Pro"):
+        return "金色Pro"
+    return val
 
 DEFAULT_ATTRIBUTES = [
     # (attr_key, attr_label, attr_type, bound_platforms, dict_type, sort_order, is_system, is_required, is_filter)
@@ -73,6 +85,7 @@ DEFAULT_DICTS = [
     ("health_status", "人机", "人机", "人机", "captcha", "🟠", 4, 0, 1),
     ("health_status", "短信", "短信", "短信", "sms", "🟣", 5, 0, 1),
     ("health_status", "验证", "验证", "验证", "verify", "🔵", 6, 0, 1),
+    ("health_status", "已售出", "已售出", "已售出", "sold", "🏷️", 7, 0, 1),
     # Antigravity Pro 选项
     ("antigravity_tier", "无", "无", "无", "none", "⚪", 1, 1, 1),
     ("antigravity_tier", "蓝色Pro", "Pro", "蓝色Pro", "blue", "💎", 2, 0, 1),
@@ -268,8 +281,10 @@ def compute_warming_info(
         hint = "本地复核提醒已到期" if ready else f"距本地复核提醒还剩 {remaining} 天"
         if is_risk:
             label = f"待验证（{status}）"
-        elif status in ("不可用", "封号"):
+        elif status in ("不可用", "封号", "已售出"):
             label = status
+            if status == "已售出":
+                hint = "账号已售出，已隐藏浏览器入口以避免误触风控"
 
     return {
         "phase": phase,
@@ -537,13 +552,7 @@ class DatabaseService:
         item = dict(row)
         eff_offset = self.totp_offset_seconds if offset_seconds is None else int(offset_seconds or 0)
         item["health_status"] = (item.get("health_status") or "可用").strip()
-        raw_ag = (item.get("antigravity_tier") or "无").strip()
-        if raw_ag in ("蓝色Pro", "蓝色背景色Pro", "蓝Pro"):
-            item["antigravity_tier"] = "蓝色Pro"
-        elif raw_ag in ("金色Pro", "金色背景色Pro", "金Pro"):
-            item["antigravity_tier"] = "金色Pro"
-        else:
-            item["antigravity_tier"] = "无"
+        item["antigravity_tier"] = _normalize_antigravity_tier(item.get("antigravity_tier"))
 
         item["device_tag"] = (item.get("device_tag") or "主机").strip()
         item["password_modified"] = int(item.get("password_modified") or 0)
@@ -644,13 +653,17 @@ class DatabaseService:
             query += " AND (deactivated_date IS NULL OR deactivated_date = '')"
         elif status == "deactivated":
             query += " AND (deactivated_date IS NOT NULL AND deactivated_date != '')"
-        if antigravity_tier and antigravity_tier != "All":
-            if antigravity_tier in ("蓝色Pro", "蓝色背景色Pro", "蓝Pro"):
+        ag_filter = (antigravity_tier or "").strip()
+        if ag_filter and ag_filter != "All":
+            if ag_filter in ("蓝色Pro", "蓝色背景色Pro", "蓝Pro"):
                 query += " AND (antigravity_tier = '蓝色Pro' OR antigravity_tier = '蓝色背景色Pro' OR antigravity_tier = '蓝Pro')"
-            elif antigravity_tier in ("金色Pro", "金色背景色Pro", "金Pro"):
+            elif ag_filter in ("金色Pro", "金色背景色Pro", "金Pro"):
                 query += " AND (antigravity_tier = '金色Pro' OR antigravity_tier = '金色背景色Pro' OR antigravity_tier = '金Pro')"
-            else:
+            elif ag_filter == "无":
                 query += " AND (antigravity_tier = '无' OR antigravity_tier IS NULL OR antigravity_tier = '')"
+            else:
+                query += " AND antigravity_tier = ?"
+                params.append(ag_filter)
         if search and search.strip():
             escaped = search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             kw = f"%{escaped}%"
@@ -678,13 +691,7 @@ class DatabaseService:
         health_status = (data.get("health_status") or "可用").strip()
         if health_status not in VALID_HEALTH_STATUSES:
             health_status = "可用"
-        raw_ag = (data.get("antigravity_tier") or "无").strip()
-        if raw_ag in ("蓝色Pro", "蓝色背景色Pro", "蓝Pro"):
-            antigravity_tier = "蓝色Pro"
-        elif raw_ag in ("金色Pro", "金色背景色Pro", "金Pro"):
-            antigravity_tier = "金色Pro"
-        else:
-            antigravity_tier = "无"
+        antigravity_tier = _normalize_antigravity_tier(data.get("antigravity_tier"))
 
         device_tag = (data.get("device_tag") or "主机").strip()
         account = (data.get("account") or "").strip()
@@ -1145,13 +1152,22 @@ class DatabaseService:
         fp_cfg = dict(existing.get("fp_config") or {})
         new_url = (proxy_url or "").strip()
         new_node = (proxy_node or "").strip()
+        old_url = str(fp_cfg.get("proxy") or "").strip()
+        old_node = str(fp_cfg.get("proxy_node") or "").strip()
 
         if fp_cfg.get("node_locked"):
-            if new_url != fp_cfg.get("proxy", "") or new_node != fp_cfg.get("proxy_node", ""):
+            if new_url != old_url or new_node != old_node:
                 return {
                     "ok": False,
                     "error": f"该账号已锁定节点 [{fp_cfg.get('proxy_node') or '直连'}]，不解锁不可变更节点！",
                 }
+
+        if new_node != old_node or new_url != old_url:
+            fp_cfg.pop("last_exit_ip", None)
+            fp_cfg.pop("exit_country_code", None)
+            fp_cfg["timezone"] = ""
+            fp_cfg["locale"] = ""
+            fp_cfg["accept_languages"] = ""
 
         fp_cfg["proxy"] = new_url
         fp_cfg["proxy_node"] = new_node
@@ -1373,13 +1389,19 @@ class DatabaseService:
         dict_key = (data.get("dict_key") or "").strip()
         dict_label = (data.get("dict_label") or dict_key).strip()
         dict_value = (data.get("dict_value") or dict_key).strip()
-        color_class = (data.get("color_class") or "").strip()
-        icon = (data.get("icon") or "").strip()
+        has_color_class = "color_class" in data
+        has_icon = "icon" in data
+        color_class = (data.get("color_class") or "").strip() if has_color_class else ""
+        icon = (data.get("icon") or "").strip() if has_icon else ""
         sort_order = int(data.get("sort_order") or 0)
         is_default = 1 if data.get("is_default") in (1, True, "1", "true") else 0
 
         if not dict_type or not dict_key:
             return {"ok": False, "error": "字典分类和标识键不能为空"}
+
+        is_ultra_tier = dict_type == "antigravity_tier" and (
+            "ultra" in dict_key.lower() or "ultra" in dict_label.lower()
+        )
 
         with self._write_tx() as conn:
             existing = conn.execute(
@@ -1396,6 +1418,20 @@ class DatabaseService:
                 )
 
             if item_id:
+                cur_meta = conn.execute(
+                    "SELECT color_class, icon FROM system_dicts WHERE id = ?",
+                    (int(item_id),),
+                ).fetchone()
+                if cur_meta:
+                    if not has_color_class:
+                        color_class = (cur_meta["color_class"] or "").strip()
+                    if not has_icon:
+                        icon = (cur_meta["icon"] or "").strip()
+                if is_ultra_tier:
+                    if not color_class:
+                        color_class = "ultra"
+                    if not has_icon and not icon:
+                        icon = "⚡"
                 conn.execute(
                     """
                     UPDATE system_dicts SET
@@ -1407,6 +1443,11 @@ class DatabaseService:
                 )
                 row = conn.execute("SELECT * FROM system_dicts WHERE id = ?", (int(item_id),)).fetchone()
             else:
+                if is_ultra_tier:
+                    if not color_class:
+                        color_class = "ultra"
+                    if not icon:
+                        icon = "⚡"
                 cur = conn.execute(
                     """
                     INSERT INTO system_dicts 
@@ -1467,9 +1508,7 @@ class DatabaseService:
             device_totals = Counter(row["device_tag"] for row in rows)
             google, chatgpt, claude = (platform_totals[key] for key in ("Google", "ChatGPT", "Claude"))
             health_counts = dict.fromkeys((*VALID_HEALTH_STATUSES, "未核对"), 0)
-            ag_none = 0
-            ag_blue = 0
-            ag_gold = 0
+            ag_totals: Counter[str] = Counter()
             for row in rows:
                 status = (row["health_status"] or "可用").strip()
                 reviewed = bool(_decode_custom_fields(row["review_fields"]).get("google_reviewed_at"))
@@ -1477,13 +1516,7 @@ class DatabaseService:
                 health_counts[availability] += 1
                 if status in health_counts and status not in AVAILABILITY_STATES:
                     health_counts[status] += 1
-                tier = row["antigravity_tier"] or ""
-                if tier in ("蓝色Pro", "蓝色背景色Pro", "蓝Pro"):
-                    ag_blue += 1
-                elif tier in ("金色Pro", "金色背景色Pro", "金Pro"):
-                    ag_gold += 1
-                elif tier in ("", "无"):
-                    ag_none += 1
+                ag_totals[_normalize_antigravity_tier(row["antigravity_tier"])] += 1
             available = health_counts["可用"]
             unavailable = health_counts["不可用"]
 
@@ -1501,6 +1534,9 @@ class DatabaseService:
                 k = r["dict_key"]
                 device_counts[k] = device_totals[k]
 
+            ag_none = ag_totals.get("无", 0)
+            ag_blue = ag_totals.get("蓝色Pro", 0)
+            ag_gold = ag_totals.get("金色Pro", 0)
             antigravity_counts = {
                 "无": ag_none,
                 "蓝色Pro": ag_blue,
@@ -1508,6 +1544,14 @@ class DatabaseService:
                 "蓝色背景色Pro": ag_blue,
                 "金色背景色Pro": ag_gold,
             }
+            dict_ag_tiers = conn.execute(
+                "SELECT dict_key FROM system_dicts WHERE dict_type = 'antigravity_tier' ORDER BY sort_order ASC, id ASC"
+            ).fetchall()
+            for r in dict_ag_tiers:
+                k = r["dict_key"]
+                antigravity_counts.setdefault(k, ag_totals.get(_normalize_antigravity_tier(k), 0))
+            for k, v in ag_totals.items():
+                antigravity_counts.setdefault(k, v)
 
         return {
             "total": total,

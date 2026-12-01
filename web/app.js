@@ -22,6 +22,7 @@ const state = {
   // Proxy Node Selector & Lock State
   proxyEnv: null,
   nodeModalAccountId: null,
+  selectedNodeSource: "全部",
   selectedRegion: "全部",
   selectedProxyUrl: "http://127.0.0.1:17899",
   selectedNodeName: "",
@@ -476,14 +477,13 @@ function syncAntigravitySelectStyle() {
   const targets = [sel];
   if (sel._customContainer) targets.push(sel._customContainer);
 
+  const styleKey = state.antigravityFilter && state.antigravityFilter !== "All"
+    ? getAntigravityMeta(state.antigravityFilter).key
+    : "";
   targets.forEach((t) => {
-    t.classList.remove("ag-select-blue", "ag-select-gold", "ag-select-none");
-    if (state.antigravityFilter === "蓝色Pro" || state.antigravityFilter === "蓝色背景色Pro") {
-      t.classList.add("ag-select-blue");
-    } else if (state.antigravityFilter === "金色Pro" || state.antigravityFilter === "金色背景色Pro") {
-      t.classList.add("ag-select-gold");
-    } else if (state.antigravityFilter === "无") {
-      t.classList.add("ag-select-none");
+    t.classList.remove("ag-select-blue", "ag-select-gold", "ag-select-none", "ag-select-ultra", "ag-select-custom");
+    if (styleKey) {
+      t.classList.add(`ag-select-${styleKey}`);
     }
   });
 }
@@ -504,6 +504,10 @@ function setAntigravityFilter(tier) {
   loadDashboard();
 }
 
+function isSoldAccount(account) {
+  return String(account?.health_status || "").trim() === "已售出";
+}
+
 function getHealthMeta(status) {
   switch (status) {
     case "封号":
@@ -516,6 +520,8 @@ function getHealthMeta(status) {
       return { key: "verify", label: "验证", dotClass: "dot-verify" };
     case "不可用":
       return { key: "unavailable", label: "不可用", dotClass: "dot-unavailable" };
+    case "已售出":
+      return { key: "sold", label: "已售出", dotClass: "dot-sold" };
     case "可用":
     default:
       return { key: "available", label: "可用", dotClass: "dot-available" };
@@ -539,14 +545,35 @@ function getWarmingInfo(account) {
   return account.warming || { phase: "warming", label: "待复核", hint: "" };
 }
 
+function getAntigravityDictItems() {
+  const items = (state.dicts || []).filter((d) => d.dict_type === "antigravity_tier");
+  if (items.length > 0) return items;
+  return [
+    { dict_key: "无", dict_label: "无", color_class: "none", icon: "⚪" },
+    { dict_key: "蓝色Pro", dict_label: "Pro", color_class: "blue", icon: "💎" },
+    { dict_key: "金色Pro", dict_label: "Pro", color_class: "gold", icon: "👑" },
+  ];
+}
+
 function getAntigravityMeta(tier) {
   const t = (tier || "无").trim();
+  if (!t || t === "无") {
+    return {
+      key: "none",
+      value: "无",
+      label: "无",
+      badgeText: "无",
+      icon: "⚪",
+      dotClass: "dot-ag-none",
+    };
+  }
   if (t === "蓝色Pro" || t === "蓝色背景色Pro" || t === "蓝Pro") {
     return {
       key: "blue",
       value: "蓝色Pro",
       label: "Pro",
       badgeText: "Pro",
+      icon: "💎",
       dotClass: "dot-ag-blue",
     };
   }
@@ -556,16 +583,51 @@ function getAntigravityMeta(tier) {
       value: "金色Pro",
       label: "Pro",
       badgeText: "Pro",
+      icon: "👑",
       dotClass: "dot-ag-gold",
     };
   }
+  const dictItem = (state.dicts || []).find(
+    (d) => d.dict_type === "antigravity_tier" && d.dict_key === t
+  );
+  const label = (dictItem && dictItem.dict_label ? dictItem.dict_label : t).trim() || t;
+  const rawColor = (dictItem && dictItem.color_class ? dictItem.color_class : "").trim().replace(/^ag-/, "");
+  let styleKey = ["none", "blue", "gold", "ultra", "custom"].includes(rawColor) ? rawColor : "";
+  if (!styleKey) {
+    styleKey = t.toLowerCase().includes("ultra") || label.toLowerCase().includes("ultra") ? "ultra" : "custom";
+  }
+  const rawIcon = (dictItem && dictItem.icon ? dictItem.icon : "").trim();
+  const icon = rawIcon || (styleKey === "ultra" ? "⚡" : "");
   return {
-    key: "none",
-    value: "无",
-    label: "无",
-    badgeText: "无",
-    dotClass: "dot-ag-none",
+    key: styleKey,
+    value: t,
+    label,
+    badgeText: label,
+    icon,
+    dotClass: `dot-ag-${styleKey}`,
   };
+}
+
+function renderAntigravityPopoverOptions(accountId, currentTier, compact = false) {
+  const curMeta = getAntigravityMeta(currentTier || "无");
+  return getAntigravityDictItems()
+    .map((d) => {
+      const optMeta = getAntigravityMeta(d.dict_key);
+      const isActive = optMeta.value === curMeta.value;
+      let displayText;
+      if (optMeta.value === "无") {
+        displayText = compact ? "无" : "无 (未标记)";
+      } else {
+        const icon = (d.icon || optMeta.icon || "").trim();
+        const label = (d.dict_label || optMeta.label || d.dict_key).trim();
+        displayText = `${icon ? `${icon} ` : ""}${label}`;
+      }
+      return `
+        <button class="ag-opt opt-${optMeta.key} ${isActive ? "active" : ""}" data-tier="${escapeHtml(d.dict_key)}" onclick="onQuickSelectAntigravity(${accountId}, this.dataset.tier)">
+          <span class="badge-dot ${optMeta.dotClass}"></span><span>${escapeHtml(displayText)}</span>
+        </button>`;
+    })
+    .join("");
 }
 
 function getDeviceMeta(tag) {
@@ -594,10 +656,10 @@ function toggleAntigravityMenu(event, accountId) {
   event.stopPropagation();
   const menuEl = document.getElementById(`ag-menu-${accountId}`);
   if (!menuEl) return;
-  const isShown = menuEl.style.display === "block";
+  const isShown = menuEl.style.display === "flex" || menuEl.style.display === "block";
   closeAllHealthPopovers();
   if (!isShown) {
-    menuEl.style.display = "block";
+    menuEl.style.display = "flex";
   }
 }
 
@@ -857,6 +919,7 @@ function renderCardItem(item, remaining) {
       : usage.status_label;
 
   const hMeta = getAccountHealthMeta(item);
+  const isSold = isSoldAccount(item);
   const agMeta = getAntigravityMeta(item.antigravity_tier || "无");
 
   const isPwdModified = !!item.password_modified;
@@ -951,20 +1014,13 @@ function renderCardItem(item, remaining) {
     <div class="u-ag-dropdown" data-acc-id="${item.id}">
       <button class="u-ag-btn ag-${agMeta.key}" onclick="toggleAntigravityMenu(event, ${item.id})" title="点击切换 Antigravity 选项标记">
         <span class="badge-dot ${agMeta.dotClass}"></span>
+        ${(agMeta.key === "ultra" || agMeta.key === "custom") && agMeta.icon ? `<span class="ag-btn-icon">${escapeHtml(agMeta.icon)}</span>` : ""}
         <span class="ag-btn-label">${escapeHtml(agMeta.badgeText)}</span>
         <span class="health-arrow">▾</span>
       </button>
       <div class="u-ag-popover" id="ag-menu-${item.id}" style="display: none;">
         <div class="popover-title">Antigravity 标记</div>
-        <button class="ag-opt opt-none ${agMeta.key === 'none' ? 'active' : ''}" onclick="onQuickSelectAntigravity(${item.id}, '无')">
-          <span class="badge-dot dot-ag-none"></span><span>无 (未标记)</span>
-        </button>
-        <button class="ag-opt opt-blue ${agMeta.key === 'blue' ? 'active' : ''}" onclick="onQuickSelectAntigravity(${item.id}, '蓝色Pro')">
-          <span class="badge-dot dot-ag-blue"></span><span>💎 Pro</span>
-        </button>
-        <button class="ag-opt opt-gold ${agMeta.key === 'gold' ? 'active' : ''}" onclick="onQuickSelectAntigravity(${item.id}, '金色Pro')">
-          <span class="badge-dot dot-ag-gold"></span><span>👑 Pro</span>
-        </button>
+        ${renderAntigravityPopoverOptions(item.id, item.antigravity_tier || "无", false)}
       </div>
     </div>
   `;
@@ -996,6 +1052,9 @@ function renderCardItem(item, remaining) {
         </button>
         <button class="health-opt ${hMeta.key === 'unavailable' ? 'active' : ''}" onclick="onQuickSelectHealth(${item.id}, '不可用')">
           <span class="badge-dot dot-unavailable"></span><span>不可用 (闲置停用)</span>
+        </button>
+        <button class="health-opt ${hMeta.key === 'sold' ? 'active' : ''}" onclick="onQuickSelectHealth(${item.id}, '已售出')">
+          <span class="badge-dot dot-sold"></span><span>已售出 (禁用浏览器)</span>
         </button>
       </div>
     </div>
@@ -1195,9 +1254,13 @@ function renderCardItem(item, remaining) {
               ? `<button class="copy-btn" onclick="copyFieldValue(this, ${item.id}, 'secret_key', '2FA秘钥')">2FA</button>`
               : ""
           }
-          <button class="btn-browser" onclick="onClickLaunchBrowser(${item.id}, this)" title="打开账号专属浏览器">
+          ${
+            isSold
+              ? ""
+              : `<button class="btn-browser" onclick="onClickLaunchBrowser(${item.id}, this)" title="打开账号专属浏览器">
             🌐 启动浏览器
-          </button>
+          </button>`
+          }
         </div>
       </div>
 
@@ -1251,6 +1314,7 @@ function renderTableView(remaining, list = state.accounts) {
       const totpFormatted = hasTotp ? formatTotpCode(item.totp.code) : "-";
       const usage = item.usage || { status: "active", status_label: "使用中", duration_text: "使用中" };
       const hMeta = getAccountHealthMeta(item);
+      const isSold = isSoldAccount(item);
       const warmInfo = getWarmingInfo(item);
       const agMeta = getAntigravityMeta(item.antigravity_tier || "无");
       const devMeta = getDeviceMeta(item.device_tag || "主机");
@@ -1298,6 +1362,9 @@ function renderTableView(remaining, list = state.accounts) {
             <button class="health-opt ${hMeta.key === 'unavailable' ? 'active' : ''}" onclick="onQuickSelectHealth(${item.id}, '不可用')">
               <span class="badge-dot dot-unavailable"></span><span>不可用</span>
             </button>
+            <button class="health-opt ${hMeta.key === 'sold' ? 'active' : ''}" onclick="onQuickSelectHealth(${item.id}, '已售出')">
+              <span class="badge-dot dot-sold"></span><span>已售出</span>
+            </button>
           </div>
         </div>
       `;
@@ -1306,20 +1373,13 @@ function renderTableView(remaining, list = state.accounts) {
         <div class="u-ag-dropdown" data-acc-id="${item.id}">
           <button class="u-ag-btn ag-${agMeta.key}" onclick="toggleAntigravityMenu(event, ${item.id})" title="快捷维护 Antigravity 标记">
             <span class="badge-dot ${agMeta.dotClass}"></span>
+            ${(agMeta.key === "ultra" || agMeta.key === "custom") && agMeta.icon ? `<span class="ag-btn-icon">${escapeHtml(agMeta.icon)}</span>` : ""}
             <span class="ag-btn-label">${escapeHtml(agMeta.badgeText)}</span>
             <span class="health-arrow">▾</span>
           </button>
           <div class="u-ag-popover" id="ag-menu-${item.id}" style="display: none;">
             <div class="popover-title">Antigravity 标记</div>
-            <button class="ag-opt opt-none ${agMeta.key === 'none' ? 'active' : ''}" onclick="onQuickSelectAntigravity(${item.id}, '无')">
-              <span class="badge-dot dot-ag-none"></span><span>无</span>
-            </button>
-            <button class="ag-opt opt-blue ${agMeta.key === 'blue' ? 'active' : ''}" onclick="onQuickSelectAntigravity(${item.id}, '蓝色Pro')">
-              <span class="badge-dot dot-ag-blue"></span><span>💎 Pro</span>
-            </button>
-            <button class="ag-opt opt-gold ${agMeta.key === 'gold' ? 'active' : ''}" onclick="onQuickSelectAntigravity(${item.id}, '金色Pro')">
-              <span class="badge-dot dot-ag-gold"></span><span>👑 Pro</span>
-            </button>
+            ${renderAntigravityPopoverOptions(item.id, item.antigravity_tier || "无", true)}
           </div>
         </div>
       `;
@@ -1438,7 +1498,11 @@ function renderTableView(remaining, list = state.accounts) {
           </td>
           <td>
             <div class="tb-col-actions">
-              <button class="btn-browser tb-btn-browser" onclick="onClickLaunchBrowser(${item.id}, this)" title="打开账号专属浏览器">🌐 启动</button>
+              ${
+                isSold
+                  ? ""
+                  : `<button class="btn-browser tb-btn-browser" onclick="onClickLaunchBrowser(${item.id}, this)" title="打开账号专属浏览器">🌐 启动</button>`
+              }
               <div class="u-card-tools tb-tools">
                 <button class="tool-link" onclick="openQuickCredModal(${item.id})" title="4步安全改密与养号进度">养护</button>
                 ${item.account_type === "域名邮箱" ? "" : `<button class="tool-link" onclick="openLoginTools(${item.id})">登录工具</button>`}
@@ -1491,6 +1555,10 @@ function renderTableView(remaining, list = state.accounts) {
 async function onClickLaunchBrowser(accountId, btnEl = null) {
   const item = state.accounts.find((a) => a.id === accountId);
   if (!item) return;
+  if (isSoldAccount(item)) {
+    showToast("该账号已售出，已禁止启动浏览器以避免误触风控");
+    return;
+  }
   const fp = item.fp_config || {};
   if (item.account_type === "域名邮箱" || item.account_type === "Google") {
     await executeLaunchBrowser(accountId, btnEl);
@@ -1507,6 +1575,10 @@ async function onClickLaunchBrowser(accountId, btnEl = null) {
 async function executeLaunchBrowser(accountId, btnEl = null, targetUrl = "") {
   const origHtml = btnEl ? btnEl.innerHTML : "";
   const item = state.accounts.find((a) => a.id === accountId);
+  if (isSoldAccount(item)) {
+    showToast("该账号已售出，已禁止启动浏览器以避免误触风控");
+    return;
+  }
   if (btnEl) {
     btnEl.classList.add("loading");
     btnEl.disabled = true;
@@ -1546,6 +1618,12 @@ function showBrowserLaunchResult(accountId, result, account = state.accounts.fin
   if (account && account.account_type !== "域名邮箱") openLoginTools(accountId);
   if (result.profile_cleanup_pending) {
     showToast("请关闭该账号的浏览器窗口后重新启动，以处理旧扩展。");
+  } else if (result.active_proxy_node) {
+    const slotHost = (result.runtime_proxy || "").replace(/^https?:\/\//i, "");
+    showToast(
+      `已请求打开浏览器 · 出口: ${result.active_proxy_node}${slotHost ? " (" + slotHost + ")" : ""}`,
+      3600
+    );
   } else {
     showToast("已请求打开浏览器。");
   }
@@ -1558,6 +1636,11 @@ function openLoginTools(accountId) {
 
 async function showFloatingLoginTools(accountId = state.loginToolsAccountId) {
   if (!accountId) return;
+  const targetAcc = state.accounts.find((a) => a.id === accountId);
+  if (isSoldAccount(targetAcc)) {
+    showToast("该账号已售出，已禁止贴到浏览器以避免误触风控");
+    return;
+  }
   let error = "无法打开悬浮登录工具，可在 KeyVault 主窗口复制。";
   try {
     const result = await callApi("show_login_tools", accountId);
@@ -1589,6 +1672,8 @@ function renderLoginTools() {
   toolbar.hidden = !account;
   document.getElementById("login-tool-account").textContent = account?.account || "";
   document.getElementById("login-tool-copy-password").disabled = !account?.password;
+  const floatingBtn = document.getElementById("login-tool-floating-btn");
+  if (floatingBtn) floatingBtn.hidden = isSoldAccount(account);
   renderLoginToolsTotp(account);
 }
 
@@ -1629,6 +1714,14 @@ async function openNodeModal(accountId) {
   const item = state.accounts.find((a) => a.id === accountId);
   if (!item) return;
   state.nodeModalAccountId = accountId;
+  state.selectedNodeSource = "全部";
+
+  const verifyBanner = document.getElementById("node-verify-banner");
+  if (verifyBanner) {
+    verifyBanner.style.display = "none";
+    verifyBanner.className = "node-verify-banner";
+    verifyBanner.textContent = "";
+  }
 
   const fp = item.fp_config || {};
   document.getElementById("node-modal-title").textContent = `节点锁定配置 · [${fp.profile_code || "FP"}] ${item.masked_account}`;
@@ -1646,11 +1739,16 @@ async function openNodeModal(accountId) {
   const subEl = document.getElementById("node-modal-sub");
   const btnSaveOnly = document.getElementById("btn-save-node-only");
   const btnSaveLaunch = document.getElementById("btn-save-and-launch");
+  const btnVerify = document.getElementById("btn-verify-selected-node");
 
   if (loadingEl) loadingEl.style.display = "flex";
   if (contentEl) contentEl.style.display = "none";
   if (btnSaveOnly) btnSaveOnly.disabled = true;
-  if (btnSaveLaunch) btnSaveLaunch.disabled = true;
+  if (btnVerify) btnVerify.disabled = true;
+  if (btnSaveLaunch) {
+    btnSaveLaunch.disabled = true;
+    btnSaveLaunch.style.display = isSoldAccount(item) ? "none" : "inline-flex";
+  }
   subEl.textContent = "正在实时探测本机代理端口与节点列表，请稍候...";
 
   try {
@@ -1662,6 +1760,7 @@ async function openNodeModal(accountId) {
   if (loadingEl) loadingEl.style.display = "none";
   if (contentEl) contentEl.style.display = "block";
   if (btnSaveOnly) btnSaveOnly.disabled = false;
+  if (btnVerify) btnVerify.disabled = false;
   if (btnSaveLaunch) btnSaveLaunch.disabled = false;
 
   const env = state.proxyEnv;
@@ -1737,6 +1836,7 @@ async function openNodeModal(accountId) {
   syncCustomSelect(portSelect);
 
   renderNodeModalLockState(item);
+  renderNodeSourceTabs();
   renderNodeRegionTabs();
   renderNodeGrid(!!fp.node_locked);
 
@@ -1755,6 +1855,7 @@ function onCustomProxyUrlInput(val) {
 function renderNodeModalLockState(item) {
   const fp = item.fp_config || {};
   const isLocked = !!fp.node_locked;
+  const isSold = isSoldAccount(item);
   const banner = document.getElementById("node-locked-banner");
   const portSelect = document.getElementById("node-port-select");
   const customInput = document.getElementById("node-custom-proxy");
@@ -1775,15 +1876,63 @@ function renderNodeModalLockState(item) {
     btnSaveOnly.style.display = "inline-flex";
     btnSaveLaunch.textContent = "🚀 锁定此配置并启动浏览器";
   }
+  btnSaveLaunch.style.display = isSold ? "none" : "inline-flex";
   syncCustomSelect(portSelect);
 }
 
+function renderNodeSourceTabs() {
+  const tabsEl = document.getElementById("node-source-tabs");
+  if (!tabsEl) return;
+  const sources = (state.proxyEnv && state.proxyEnv.sources) || [];
+  if (sources.length <= 1) {
+    tabsEl.style.display = "none";
+    tabsEl.innerHTML = "";
+    state.selectedNodeSource = "全部";
+    return;
+  }
+  const totalCount = (state.proxyEnv && state.proxyEnv.nodes ? state.proxyEnv.nodes.length : 0);
+  if (!tabsEl._delegated) {
+    tabsEl._delegated = true;
+    tabsEl.addEventListener("click", (e) => {
+      const btn = e.target.closest(".source-tab[data-source]");
+      if (btn) selectNodeSource(btn.getAttribute("data-source") || "全部");
+    });
+  }
+  tabsEl.style.display = "flex";
+  const allActive = state.selectedNodeSource === "全部" ? "active" : "";
+  const sourceButtons = sources
+    .map(
+      (s) =>
+        `<button type="button" class="source-tab ${state.selectedNodeSource === s.name ? "active" : ""}" data-source="${escapeHtml(s.name)}">${escapeHtml(s.name)} <span class="source-count">${Number(s.count || 0)}</span></button>`
+    )
+    .join("");
+  tabsEl.innerHTML =
+    `<button type="button" class="source-tab ${allActive}" data-source="全部">全部订阅 <span class="source-count">${totalCount}</span></button>` +
+    sourceButtons;
+}
+
+function selectNodeSource(sourceName) {
+  state.selectedNodeSource = sourceName || "全部";
+  const item = state.accounts.find((a) => a.id === state.nodeModalAccountId);
+  const isLocked = !!(item && item.fp_config && item.fp_config.node_locked);
+  renderNodeSourceTabs();
+  renderNodeRegionTabs();
+  renderNodeGrid(isLocked);
+}
+
 function renderNodeRegionTabs() {
-  const nodes = (state.proxyEnv && state.proxyEnv.nodes) || [];
+  const allNodes = (state.proxyEnv && state.proxyEnv.nodes) || [];
+  const sourceFiltered =
+    state.selectedNodeSource === "全部"
+      ? allNodes
+      : allNodes.filter((n) => n.source === state.selectedNodeSource);
   const regions = ["全部"];
-  nodes.forEach((n) => {
+  sourceFiltered.forEach((n) => {
     if (n.region && !regions.includes(n.region)) regions.push(n.region);
   });
+  if (!regions.includes(state.selectedRegion)) {
+    state.selectedRegion = "全部";
+  }
 
   const tabsEl = document.getElementById("node-region-tabs");
   if (!tabsEl) return;
@@ -1813,7 +1962,14 @@ function selectNodeRegion(region) {
 function renderNodeGrid(isLocked) {
   const nodes = (state.proxyEnv && state.proxyEnv.nodes) || [];
   const activeNodeName = (state.proxyEnv && state.proxyEnv.active_node) || "";
-  const filtered = state.selectedRegion === "全部" ? nodes : nodes.filter((n) => n.region === state.selectedRegion);
+  const sourceFiltered =
+    state.selectedNodeSource === "全部"
+      ? nodes
+      : nodes.filter((n) => n.source === state.selectedNodeSource);
+  const filtered =
+    state.selectedRegion === "全部"
+      ? sourceFiltered
+      : sourceFiltered.filter((n) => n.region === state.selectedRegion);
   const gridEl = document.getElementById("node-grid-container");
   if (!gridEl) return;
   if (!gridEl._delegated) {
@@ -1845,8 +2001,12 @@ function renderNodeGrid(isLocked) {
     return;
   }
 
+  const showSourceTag =
+    state.selectedNodeSource === "全部" &&
+    ((state.proxyEnv && state.proxyEnv.sources && state.proxyEnv.sources.length > 1) || false);
+
   gridEl.innerHTML =
-    (state.selectedRegion === "全部" ? portOnlyCard : "") +
+    (state.selectedRegion === "全部" && state.selectedNodeSource === "全部" ? portOnlyCard : "") +
     filtered
       .map((n) => {
         const isSel = n.name === state.selectedNodeName;
@@ -1855,18 +2015,78 @@ function renderNodeGrid(isLocked) {
         const activeBadge = isLiveActive ? `<span class="node-item-badge" title="本机当前正在生效的代理节点">🟢 当前在用</span>` : "";
         const isRecommend = isClaudeAcc && /miyaip|isp|住宅|家宽/i.test(n.name);
         const recBadge = isRecommend ? `<span class="node-badge-recommend">🌟 推荐住宅</span>` : "";
+        const srcTag = showSourceTag && n.source
+          ? `<span class="node-source-tag" title="来源订阅: ${escapeHtml(n.source)}">${escapeHtml(n.source)}</span>`
+          : "";
         return `
           <div class="node-item ${isSel ? "selected" : ""} ${isLiveActive ? "is-active-now" : ""} ${isLocked ? "disabled" : ""}" data-node-name="${escapeHtml(n.name)}" data-node-locked="${isLocked ? "1" : "0"}">
-            <span style="display:flex;align-items:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+            <span style="display:flex;align-items:center;gap:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
               ${escapeHtml(n.name)}
               ${activeBadge}
               ${recBadge}
             </span>
-            ${delayHtml}
+            <span style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
+              ${srcTag}
+              ${delayHtml}
+            </span>
           </div>
         `;
       })
       .join("");
+}
+
+async function verifySelectedProxyNode() {
+  const accId = state.nodeModalAccountId;
+  if (!accId) return;
+  const item = state.accounts.find((a) => a.id === accId);
+  const fp = (item && item.fp_config) || {};
+  const targetNode = (fp.node_locked ? fp.proxy_node : state.selectedNodeName) || "";
+  const banner = document.getElementById("node-verify-banner");
+  const btn = document.getElementById("btn-verify-selected-node");
+  if (btn) {
+    btn.classList.add("loading");
+    btn.disabled = true;
+  }
+  if (banner) {
+    banner.style.display = "block";
+    banner.className = "node-verify-banner";
+    banner.textContent = targetNode
+      ? `⏳ 正在通过独立隔离槽位验证 [${targetNode}] 的真实出口 IP...`
+      : "⏳ 正在检测当前绑定代理端口的真实出口 IP...";
+  }
+  try {
+    const res = targetNode
+      ? await callApi("verify_proxy_node", targetNode, accId)
+      : await callApi("probe_account_proxy_geo", accId, false);
+    if (!banner) return;
+    banner.style.display = "block";
+    if (res && res.ok) {
+      const slotPort = res.runtime_proxy || res.proxy_url || "";
+      const locText = [res.country_code, res.city].filter(Boolean).join(" · ");
+      const tzText = res.timezone ? ` · 时区 ${res.timezone}` : "";
+      if (res.region_mismatch) {
+        banner.className = "node-verify-banner is-warn";
+        banner.textContent = `⚠️ ${res.warning || "出口地区与节点名不一致"} (隔离端口: ${slotPort})`;
+      } else {
+        banner.className = "node-verify-banner is-ok";
+        banner.textContent = `✅ 出口已核验：${res.ip || "-"} (${locText || "-"}${tzText}) · 隔离端口 ${slotPort || "-"}`;
+      }
+    } else {
+      banner.className = "node-verify-banner is-err";
+      banner.textContent = `❌ 出口验证失败：${res?.error || "节点不可达或超时"}`;
+    }
+  } catch (err) {
+    if (banner) {
+      banner.style.display = "block";
+      banner.className = "node-verify-banner is-err";
+      banner.textContent = `❌ 出口验证异常：${err.message}`;
+    }
+  } finally {
+    if (btn) {
+      btn.classList.remove("loading");
+      btn.disabled = false;
+    }
+  }
 }
 
 function onSelectNodeItem(nodeName, isLocked) {
@@ -1901,6 +2121,10 @@ async function saveAndLockNode(andLaunch = false) {
   if (!accId) return;
   const item = state.accounts.find((a) => a.id === accId);
   if (!item) return;
+  if (andLaunch && isSoldAccount(item)) {
+    showToast("该账号已售出，已禁止启动浏览器以避免误触风控");
+    return;
+  }
 
   const btn = andLaunch ? document.getElementById("btn-save-and-launch") : document.getElementById("btn-save-node-only");
   if (btn) {
@@ -2564,11 +2788,12 @@ function getRadioHealth() {
 }
 
 function setRadioAntigravity(tier) {
-  let targetVal = tier || "无";
+  let targetVal = (tier || "无").trim();
   if (targetVal === "蓝色背景色Pro" || targetVal === "蓝Pro") targetVal = "蓝色Pro";
   if (targetVal === "金色背景色Pro" || targetVal === "金Pro") targetVal = "金色Pro";
-  const radio = document.querySelector(`input[name="antigravity_tier"][value="${targetVal}"]`);
-  if (radio) radio.checked = true;
+  document.querySelectorAll('input[name="antigravity_tier"]').forEach((radio) => {
+    radio.checked = radio.value === targetVal;
+  });
 }
 
 function getRadioAntigravity() {
@@ -3046,7 +3271,7 @@ function renderDictPane(dictType) {
   const subs = {
     account_type: "配置支持的账号平台（如 ChatGPT, Google, WorkBuddy, Qcoder 等）",
     device_tag: "配置设备标签（如 主机, iPhone, Pad, MacBook 等）",
-    health_status: "配置账号可用性状态（如 可用, 封号, 人机, 短信, 验证 等）",
+    health_status: "配置账号可用性状态（如 可用, 不可用, 已售出, 封号, 人机, 短信, 验证 等）",
     antigravity_tier: "配置 Antigravity 选项（无, 蓝色Pro, 金色Pro 等）",
   };
 
@@ -3104,6 +3329,9 @@ function openAddDictModal() {
   const dictType = state.currentDictTab.replace("dict-", "");
   document.getElementById("dict-field-id").value = "";
   document.getElementById("dict-field-type").value = dictType;
+  document.getElementById("dict-field-key").readOnly = false;
+  const iconInp = document.getElementById("dict-field-icon");
+  if (iconInp) iconInp.value = "";
   if (title) title.textContent = "添加字典项";
   modal.style.display = "flex";
 }
@@ -3122,6 +3350,8 @@ function openEditDictModal(dictId) {
   document.getElementById("dict-field-key").value = item.dict_key;
   document.getElementById("dict-field-key").readOnly = !!item.is_system;
   document.getElementById("dict-field-label").value = item.dict_label || item.dict_key;
+  const iconInp = document.getElementById("dict-field-icon");
+  if (iconInp) iconInp.value = item.icon || "";
   document.getElementById("dict-field-sort").value = item.sort_order || 0;
   document.getElementById("dict-field-default").checked = !!item.is_default;
 
@@ -3140,6 +3370,8 @@ async function submitDictForm(event) {
   const dict_type = document.getElementById("dict-field-type").value;
   const dict_key = document.getElementById("dict-field-key").value.trim();
   const dict_label = document.getElementById("dict-field-label").value.trim();
+  const iconEl = document.getElementById("dict-field-icon");
+  const icon = iconEl ? iconEl.value.trim() : "";
   const sort_order = parseInt(document.getElementById("dict-field-sort").value, 10) || 0;
   const is_default = document.getElementById("dict-field-default").checked ? 1 : 0;
 
@@ -3151,6 +3383,7 @@ async function submitDictForm(event) {
     sort_order,
     is_default,
   };
+  if (iconEl) payload.icon = icon;
   if (idVal) payload.id = parseInt(idVal, 10);
 
   try {
@@ -3880,6 +4113,7 @@ function renderAccountModalDynamicFields(accountType, currentValues = {}) {
               { dict_key: "短信", dict_label: "短信验证", color_class: "sms" },
               { dict_key: "验证", dict_label: "邮箱/重置验证", color_class: "verify" },
               { dict_key: "不可用", dict_label: "不可用 (闲置)", color_class: "unavailable" },
+              { dict_key: "已售出", dict_label: "已售出", color_class: "sold" },
             ]
         )
           .map((d) => {
@@ -3934,24 +4168,20 @@ function renderAccountModalDynamicFields(accountType, currentValues = {}) {
       }
 
       if (attr.attr_key === "antigravity_tier") {
-        const dictItems = (state.dicts || []).filter((d) => d.dict_type === "antigravity_tier");
-        const curVal = currentValues.antigravity_tier || "无";
-        const radios = (dictItems.length > 0
-          ? dictItems
-          : [
-              { dict_key: "无", dict_label: "无", color_class: "ag-none" },
-              { dict_key: "蓝色Pro", dict_label: "Pro", color_class: "ag-blue" },
-              { dict_key: "金色Pro", dict_label: "Pro", color_class: "ag-gold" },
-            ]
-        )
+        const curMeta = getAntigravityMeta(currentValues.antigravity_tier || "无");
+        const radios = getAntigravityDictItems()
           .map((d) => {
-            const checked = d.dict_key === curVal ? "checked" : "";
-            const cls = d.color_class ? `pill-${escapeHtml(d.color_class)}` : "";
-            const dot = d.color_class ? `<span class="badge-dot dot-${escapeHtml(d.color_class)}"></span>` : "";
+            const meta = getAntigravityMeta(d.dict_key);
+            const checked = meta.value === curMeta.value ? "checked" : "";
+            const cls = `pill-ag-${meta.key}`;
+            const dot = `<span class="badge-dot ${meta.dotClass}"></span>`;
+            const extraIcon = !["无", "蓝色Pro", "金色Pro"].includes(d.dict_key) && meta.icon
+              ? `${escapeHtml(meta.icon)} `
+              : "";
             return `
             <label class="type-radio">
               <input type="radio" name="antigravity_tier" value="${escapeHtml(d.dict_key)}" ${checked} />
-              <span class="radio-pill ${cls}">${dot}${escapeHtml(d.dict_label || d.dict_key)}</span>
+              <span class="radio-pill ${cls}">${dot}${extraIcon}${escapeHtml(d.dict_label || d.dict_key)}</span>
             </label>
           `;
           })
@@ -4298,6 +4528,8 @@ function renderQuickCredWarming(account) {
 function renderGoogleReview(account) {
   document.getElementById("qc-google-review").hidden = account.account_type !== "Google";
   if (account.account_type !== "Google") return;
+  const secPageBtn = document.getElementById("qc-open-google-security");
+  if (secPageBtn) secPageBtn.hidden = isSoldAccount(account);
   const reviewedAt = account.custom_fields?.google_reviewed_at;
   const statusLabel = getAccountHealthMeta(account).label;
   document.getElementById("qc-modal-subtitle").textContent = `Google · ${statusLabel}`;
@@ -4571,6 +4803,11 @@ function onRtAccountSelectChange(val) {
   }
   state.activeRtAccountId = accId || null;
   const acc = getModalAccountsFallback().find((a) => a.id === accId);
+  const isSold = isSoldAccount(acc);
+  const probeLiveBtn = document.getElementById("btn-rt-probe-live-validation");
+  const startOAuthBtn = document.getElementById("btn-rt-start-oauth");
+  if (probeLiveBtn) probeLiveBtn.hidden = isSold;
+  if (startOAuthBtn) startOAuthBtn.hidden = isSold;
   const banner = document.getElementById("rt-account-status-banner");
   const ta = document.getElementById("rt-json-textarea");
   if (!acc) {
@@ -4597,6 +4834,11 @@ async function onClickStartBuiltinOAuth() {
   const accId = Number(document.getElementById("rt-modal-account-select")?.value || state.activeRtAccountId || 0);
   if (!accId) {
     showToast("请先选择一个 Google 账号");
+    return;
+  }
+  const acc = getModalAccountsFallback().find((a) => a.id === accId);
+  if (isSoldAccount(acc)) {
+    showToast("该账号已售出，已禁止启动浏览器以避免误触风控");
     return;
   }
   const statusEl = document.getElementById("oauth-loopback-status");
@@ -4787,6 +5029,11 @@ async function onClickInjectAntigravity() {
 async function onClickProbeLiveValidation() {
   const accId = Number(document.getElementById("rt-modal-account-select")?.value || 0);
   if (!accId) return;
+  const acc = getModalAccountsFallback().find((a) => a.id === accId);
+  if (isSoldAccount(acc)) {
+    showToast("该账号已售出，已禁止启动浏览器以避免误触风控");
+    return;
+  }
   showToast("🔐 正在探测实时 Google Verify 验证直链...");
   try {
     const res = await callApi("probe_live_validation", accId);
@@ -4867,6 +5114,7 @@ async function onClickProbeAiAccount(accountId) {
 function isGoogleAppealCandidate(acc) {
   if (!acc || acc.account_type !== "Google") return false;
   const health = String(acc.health_status || "可用").trim();
+  if (health === "已售出") return false;
   const gcp = String(acc.gcp_status || "none").trim();
   const rt = String(acc.rt_status || "none").trim();
   const hasValUrl = !!(acc.custom_fields && acc.custom_fields.rt_validation_url);

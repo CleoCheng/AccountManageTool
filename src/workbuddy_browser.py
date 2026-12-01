@@ -1594,14 +1594,16 @@ class WorkBuddyBrowser:
 
         fp, proxy_url, proxy_node = self._resolve_task_fp(tid, task)
         if proxy_node:
-            try:
-                sw = activate_proxy_node("WorkBuddy", proxy_url, proxy_node)
-                if isinstance(sw, dict) and sw.get("proxy_url"):
-                    proxy_url = str(sw["proxy_url"]).strip()
-                self.active_proxy_node = proxy_node
-                _sleep_action_delay(0.8, 1.4)
-            except Exception:
-                pass
+            sw = self._activate_proxy_node_safe("WorkBuddy", proxy_url, proxy_node, task_id=tid)
+            if isinstance(sw, dict) and sw.get("ok") is False:
+                raise RuntimeError(
+                    sw.get("error") or f"WorkBuddy 节点 [{proxy_node}] 激活失败，已阻止启动浏览器"
+                )
+            if isinstance(sw, dict) and str(sw.get("proxy_url") or "").strip():
+                proxy_url = str(sw["proxy_url"]).strip()
+                fp = {**fp, "proxy": proxy_url}
+            self.active_proxy_node = proxy_node
+            _sleep_action_delay(0.8, 1.4)
 
         self._lock_window()
         session_dir = self.root / str(tid)
@@ -4864,6 +4866,27 @@ class WorkBuddyBrowser:
                     self.window_lock.close()
                     self.window_lock = None
 
+    @staticmethod
+    def _activate_proxy_node_safe(
+        account_type: str,
+        proxy_url: str,
+        proxy_node: str,
+        *,
+        task_id: int | None = None,
+    ):
+        import inspect
+
+        kwargs: dict = {}
+        try:
+            params = inspect.signature(activate_proxy_node).parameters
+            if "isolate_slot" in params:
+                kwargs["isolate_slot"] = True
+            if task_id is not None and "account_id" in params:
+                kwargs["account_id"] = int(task_id)
+        except (TypeError, ValueError):
+            pass
+        return activate_proxy_node(account_type, proxy_url, proxy_node, **kwargs)
+
     def purge_cache_and_switch_node(self, next_proxy_url: str = "", next_proxy_node: str = "") -> None:
         """Ensure all round browsers are closed, wipe any residual session cache, and switch proxy node."""
         self.close()
@@ -4885,9 +4908,9 @@ class WorkBuddyBrowser:
         px = (next_proxy_url or "").strip()
         if node:
             _sleep_action_delay(1.0, 2.0)
-            try:
-                activate_proxy_node("WorkBuddy", px, node)
-                self.active_proxy_node = node
-            except Exception:
-                pass
+            sw = self._activate_proxy_node_safe("WorkBuddy", px, node)
+            if isinstance(sw, dict) and sw.get("ok") is False:
+                self.active_proxy_node = ""
+                return
+            self.active_proxy_node = node
 

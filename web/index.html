@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KeyVault · 全平台账号与凭据管家</title>
-  <link rel="stylesheet" href="style.css?v=20261118_2" />
+  <link rel="stylesheet" href="style.css?v=20261126_1" />
 </head>
 <body>
   <div class="app-shell">
@@ -191,7 +191,7 @@
           <button type="button" class="copy-btn" onclick="copyLoginToolValue(this, 'account')">复制账号</button>
           <button type="button" class="copy-btn" id="login-tool-copy-password" onclick="copyLoginToolValue(this, 'password')">复制密码</button>
           <button type="button" class="copy-btn" id="login-tool-copy-totp" onclick="copyLoginToolValue(this, 'totp')">复制验证码</button>
-          <button type="button" class="btn btn-ghost btn-xs" onclick="showFloatingLoginTools()">贴到浏览器</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="login-tool-floating-btn" onclick="showFloatingLoginTools()">贴到浏览器</button>
           <button type="button" class="btn btn-ghost btn-xs" onclick="openQuickCredModal(state.loginToolsAccountId)">养护</button>
         </div>
         <button type="button" class="btn btn-ghost btn-xs" onclick="closeLoginTools()" aria-label="关闭 登录工具">关闭</button>
@@ -596,16 +596,25 @@
           </div>
         </div>
 
+        <!-- Subscription Source Filter Tabs (shown when multiple profiles loaded) -->
+        <div class="node-source-tabs" id="node-source-tabs" style="display: none;"></div>
+
         <!-- Region Filter Tabs -->
         <div class="node-region-tabs" id="node-region-tabs"></div>
 
         <!-- Node Grid -->
         <div class="node-grid" id="node-grid-container"></div>
 
+        <!-- Live Exit Verification Banner -->
+        <div class="node-verify-banner" id="node-verify-banner" style="display: none;"></div>
+
         </div><!-- /#node-modal-main-content -->
 
         <div class="modal-footer">
           <button type="button" class="btn btn-ghost" onclick="closeNodeModal()">关闭</button>
+          <button type="button" class="btn btn-secondary" id="btn-verify-selected-node" onclick="verifySelectedProxyNode()">
+            🔍 检测出口
+          </button>
           <button type="button" class="btn btn-secondary" id="btn-save-node-only" onclick="saveAndLockNode(false)">
             🔒 仅锁定并保存节点
           </button>
@@ -945,6 +954,10 @@
             <label for="dict-field-label">显示名称 / 标签 <span class="req">*</span></label>
             <input type="text" id="dict-field-label" class="settings-input" required placeholder="例如: WorkBuddy / MacBook" />
           </div>
+          <div class="form-group" style="margin-bottom: 12px;">
+            <label for="dict-field-icon">图标（可选 Emoji）</label>
+            <input type="text" id="dict-field-icon" class="settings-input" placeholder="例如: ⚡ / 💎 / 👑" />
+          </div>
           <div class="form-grid-2" style="margin-bottom: 12px;">
             <div class="form-group">
               <label for="dict-field-sort">显示排序</label>
@@ -1054,7 +1067,7 @@
             <span class="qc-warming-hint" id="qc-google-review-time"></span>
           </div>
           <div class="qc-warming-actions">
-            <button type="button" class="btn btn-secondary btn-xs" onclick="openGoogleSecurityPage()">打开 Google 安全页</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="qc-open-google-security" onclick="openGoogleSecurityPage()">打开 Google 安全页</button>
             <select id="qc-google-review-select" class="settings-select" data-native-select aria-label="记录人工核对结果" onchange="onGoogleReviewChange(this)">
               <option value="">记录核对结果</option>
               <option value="可用">已确认登录</option>
@@ -1063,6 +1076,7 @@
               <option value="验证">待验证 · 身份</option>
               <option value="不可用">不可用</option>
               <option value="封号">封号</option>
+              <option value="已售出">已售出</option>
             </select>
           </div>
         </div>
@@ -1188,7 +1202,7 @@
             <button type="button" class="btn btn-secondary btn-sm" onclick="onClickProbeProxyGeo()" title="检测当前绑定代理出口归属地并匹配时区">
               🌍 检测代理出口/同步时区
             </button>
-            <button type="button" class="btn btn-secondary btn-sm" onclick="onClickProbeLiveValidation()" title="拉取本号实时 Google Verify 验证直链并在隔离浏览器打开">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-rt-probe-live-validation" onclick="onClickProbeLiveValidation()" title="拉取本号实时 Google Verify 验证直链并在隔离浏览器打开">
               🔐 拉取实时 Verify
             </button>
             <button type="button" class="btn btn-secondary btn-sm" onclick="onClickResetRejectedSession()" title="清理当前账号残留调试端口与未认证被拒缓存">
@@ -1205,7 +1219,7 @@
             <strong>OAuth 2.0 授权</strong>
           </div>
           <div class="rt-btn-row">
-            <button type="button" class="btn btn-primary btn-sm" onclick="onClickStartBuiltinOAuth()">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-rt-start-oauth" onclick="onClickStartBuiltinOAuth()">
               在浏览器打开授权页
             </button>
             <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-oauth" style="display:none;" onclick="onClickCancelBuiltinOAuth()">
@@ -1272,7 +1286,7 @@
     </div>
   </div>
 
-  <script src="app.js?v=20261123_1"></script>
+  <script src="app.js?v=20261126_1"></script>
   <script src="workbuddy.js?v=20261118_2"></script>
 </body>
 </html>

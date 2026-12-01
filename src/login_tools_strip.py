@@ -2095,6 +2095,7 @@ class LoginToolsStrip:
         add_url("◆ 账号停用申诉表单 (forms.gle)", "https://forms.gle/hGzM9MEUv2azZsrb9")
         add_url("◆ 关闭支付资料 (payments)", "https://payments.google.com/gp/w/home/reauthprompt?rtrp=/home/settings")
         add_url("× 取消Pro订阅 (deleteservices)", "https://myaccount.google.com/deleteservices")
+        add_url("◆ Google One · Ultra 优惠查询 (one.google.com/ai)", "https://one.google.com/ai")
         add_separator()
         add_url("★ ChatGPT 对话主页", "https://chatgpt.com/")
         add_url("✦ Claude 对话主页", "https://claude.ai/")
