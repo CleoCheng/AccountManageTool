@@ -942,3 +942,220 @@ def test_panel_geo_check_never_falls_back_to_shared_port_for_node_bound_account(
     assert probed_urls == ["http://127.0.0.1:17904"]
     assert geo_calls and geo_calls[0][2] is True
     assert "US" in geo_calls[0][0] and "JP" in geo_calls[0][0]
+
+
+def test_panel_camoufox_pid_tracking_active_account_and_paste(tmp_path: Path):
+    pasted: list[str] = []
+    messages: list[str] = []
+
+    class _CamoufoxWinStub:
+        def windows_for_profile(self, profile_dir: Path, pid: int = 0):
+            return [9901] if pid == 77889 else []
+
+        def foreground(self):
+            return 9901
+
+        def is_chromium_window(self, hwnd: int) -> bool:
+            return hwnd == 9901
+
+        def send_ctrl_v_paste(self) -> None:
+            pasted.append("ctrl+v")
+
+    panel = LoginToolsPanel(
+        None,
+        lambda aid: {"id": aid, "account": "camo_hud@gmail.com", "password": "pw", "secret_key": ""},
+        lambda: 0,
+    )
+    panel._windows = _CamoufoxWinStub()
+    cam_dir = tmp_path / "browsers" / "acc_42_camoufox"
+    session = panel_module._BrowserSession(cam_dir, 0, pid=77889)
+    panel._sessions[42] = session
+
+    assert panel.get_active_or_last_account_id() == 42
+
+    strip = SimpleNamespace(
+        form=SimpleNamespace(IsDisposed=False, InvokeRequired=False),
+        set_message=lambda text, is_warning=False: messages.append(text),
+    )
+    panel._paste_only_bg(strip, session, 9901, "密码", delay_for_focus=False)
+    assert pasted == ["ctrl+v"]
+    assert any("已填入密码" in m for m in messages)
+
+
+def test_panel_kernel_switch_stale_camoufox_lock_non_google_reset_qr_and_open_url(
+    tmp_path: Path, monkeypatch
+):
+    import threading
+    import src.browser_service as bs
+
+    # 1. Stale unlocked parent.lock on Windows must NOT keep dead Camoufox session alive forever
+    cam_dir = tmp_path / "browsers" / "acc_77_camoufox"
+    cam_dir.mkdir(parents=True, exist_ok=True)
+    (cam_dir / "parent.lock").write_text("", encoding="utf-8")
+    monkeypatch.setattr(bs, "_is_windows_file_locked", lambda _p: False)
+    monkeypatch.setattr(bs, "_camoufox_remote_window_pid", lambda _p: 0)
+
+    class _EmptyWindows:
+        def windows_for_profile(self, _p, pid=0):
+            return []
+
+        def foreground(self):
+            return 0
+
+        def hide_toolbar(self, _h):
+            pass
+
+    panel = LoginToolsPanel(
+        None,
+        lambda aid: {
+            "id": aid,
+            "account_type": "ChatGPT",
+            "account": "gpt_hud@example.test",
+            "password": "pw",
+            "secret_key": "",
+        },
+        lambda: 0,
+    )
+    panel._windows = _EmptyWindows()
+    panel._sessions[77] = panel_module._BrowserSession(cam_dir, 0, pid=0)
+    panel._tick()
+    assert 77 not in panel._sessions
+
+    # 2. Non-Google HUD never shows Google QR orange badge, reset_session uses platform URL,
+    #    and open_url on running Camoufox reports a clear warning instead of failing silently.
+    launch_calls: list[tuple[int, str]] = []
+    messages: list[tuple[str, bool]] = []
+    qr_states: list[bool] = []
+    done_reset = threading.Event()
+    done_open = threading.Event()
+
+    class _FakeApi:
+        class db:
+            @staticmethod
+            def get_app_settings_dto():
+                return {"enableGoogleQrSmsHelper": True}
+
+        def reset_rejected_session(self, aid):
+            return {"ok": True, "removed": ["DevToolsActivePort"]}
+
+        def launch_browser(self, aid, target_url="", **kw):
+            launch_calls.append((aid, target_url))
+            if target_url:
+                done_open.set()
+                return {"ok": True, "already_running": True, "kernel_engine": "camoufox"}
+            done_reset.set()
+            return {"ok": True}
+
+    class _FakeStrip:
+        def __init__(self):
+            self.handle = 1234
+            self.form = SimpleNamespace(IsDisposed=False, InvokeRequired=False)
+            self.secret = ""
+            self.last_account_check = 0.0
+            self.size = (800, 44)
+
+        def set_account(self, *_a, **_kw):
+            pass
+
+        def set_code(self, *_a, **_kw):
+            pass
+
+        def sync_qr_visual_state(self, enabled: bool):
+            qr_states.append(bool(enabled))
+
+        def set_message(self, msg: str, *, is_warning: bool = False):
+            messages.append((msg, bool(is_warning)))
+
+    class _WinStub:
+        def windows_for_profile(self, _p, pid=0):
+            return [5555]
+
+        def foreground(self):
+            return 5555
+
+        def prepare_toolbar(self, _h):
+            pass
+
+        def placement(self, _b, _w, _h):
+            return (0, 0, 800, 44)
+
+        def place_toolbar(self, _h, _rect):
+            pass
+
+        def hide_toolbar(self, _h):
+            pass
+
+    fake_strip = _FakeStrip()
+    monkeypatch.setattr(panel_module, "LoginToolsStrip", lambda *a, **kw: fake_strip)
+
+    panel2 = LoginToolsPanel(
+        None,
+        lambda aid: {
+            "id": aid,
+            "account_type": "ChatGPT",
+            "account": "gpt_hud@example.test",
+            "password": "pw",
+            "secret_key": "",
+        },
+        lambda: 0,
+        api=_FakeApi(),
+    )
+    panel2._windows = _WinStub()
+    sess = panel_module._BrowserSession(cam_dir, 0, pid=5555, geo_checked=True)
+    panel2._sessions[77] = sess
+    panel2._update_visible_strip(77, sess, 5555)
+    # Non-Google account must NEVER receive True for Google QR helper badge
+    assert qr_states == [False]
+
+    # 3. Switching kernel updates session.profile_dir cleanly via track() (Chrome -> Camoufox)
+    chrome_dir = tmp_path / "browsers" / "acc_88"
+    cam_dir_88 = tmp_path / "browsers" / "acc_88_camoufox"
+    chrome_dir.mkdir(parents=True, exist_ok=True)
+    cam_dir_88.mkdir(parents=True, exist_ok=True)
+    removed_handles: list[int] = []
+
+    class _FakeOwner:
+        IsDisposed = False
+        IsHandleCreated = True
+        InvokeRequired = False
+
+    class _SwitchWin:
+        def windows_for_profile(self, _p, pid=0):
+            return [6666]
+
+        def foreground(self):
+            return 0
+
+        def hide_toolbar(self, h):
+            removed_handles.append(h)
+
+    monkeypatch.setattr(panel_module, "_winforms_window", lambda _w: _FakeOwner())
+    panel3 = LoginToolsPanel(
+        object(),
+        lambda aid: {"id": aid, "account_type": "ChatGPT", "account": "sw@example.test", "password": "pw", "secret_key": ""},
+        lambda: 0,
+    )
+    panel3._windows = _SwitchWin()
+    panel3._start_timer = lambda: None
+    old_strip = SimpleNamespace(handle=8888, form=SimpleNamespace(Dispose=lambda: None))
+    panel3._sessions[88] = panel_module._BrowserSession(chrome_dir.resolve(), 0, pid=1001, strips={6666: old_strip}, geo_checked=True)
+    panel3.track(88, cam_dir_88, launching=True, pid=2002)
+    assert panel3._sessions[88].profile_dir == cam_dir_88.resolve()
+    assert panel3._sessions[88].pid == 2002
+    assert panel3._sessions[88].geo_checked is False
+    assert 8888 in removed_handles
+
+    actions = panel2._build_strip_actions(77, sess, 5555)
+    actions["reset_session"]()
+    assert done_reset.wait(2.0)
+    # Non-Google reset_session launches without forcing Google ServiceLogin URL
+    assert (77, "") in launch_calls
+
+    actions["open_url"]("https://ipinfo.io/json")
+    assert done_open.wait(2.0)
+    # Wait briefly for HUD marshal message
+    import time
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline and not any("Camoufox" in m for m, _ in messages):
+        time.sleep(0.02)
+    assert any("Camoufox" in m and w is True for m, w in messages)

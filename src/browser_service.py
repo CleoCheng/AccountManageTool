@@ -19,6 +19,28 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 import websockets
+from src.fingerprint_service import (
+    build_camoufox_config_chunks,
+    ensure_or_generate_fingerprint,
+    prepare_camoufox_profile_metadata,
+)
+from src.google_browser_kernels import (
+    build_fingerprint_chromium_args,
+    clear_profile_cache,
+    close_chromium_profile_and_wait,
+    detect_camoufox_path,
+    detect_fingerprint_chromium_path,
+    download_and_deploy_camoufox,
+    download_and_deploy_fp_chromium,
+    get_camoufox_profile_directory,
+    get_profile_stats,
+    is_effective_proxy_enabled_for_account,
+    is_running_profile_using_qr_helper,
+    resolve_effective_engine,
+    try_get_executable_major_version,
+    wrap_cloud_console_cold_start_url_for_qr_helper,
+)
+from src.google_qr_sms_extension import ensure_extracted as ensure_qr_sms_extension_extracted
 from src.proxy_service import _is_local_port_open, activate_proxy_node
 
 
@@ -2865,9 +2887,11 @@ def _write_chromium_preferences(
         intl["accept_languages"] = accept_languages
         intl["selected_languages"] = accept_languages
         prefs["intl"] = intl
-        # Google profiles mirror the native PurpleShield Preferences field set,
-        # which never touches ``spellcheck``; other platforms keep it.
-        if acc_type != "google":
+        # All interactive account profiles follow the unified PurpleShield
+        # Preferences field set (never tampering with ``spellcheck``); only
+        # standalone callers without an account dict (e.g. WorkBuddy automation)
+        # keep ``spellcheck``.
+        if account is None:
             spellcheck = prefs.get("spellcheck")
             if not isinstance(spellcheck, dict):
                 spellcheck = {}
@@ -3002,6 +3026,21 @@ def _get_platform_bookmarks(account_type: str, lang: str = "") -> list[tuple[str
             ("🌐 出口 IP 检测", "https://ipinfo.io/json"),
             ("🛡️ WebRTC 泄漏检测", "https://browserleaks.com/webrtc"),
         ]
+    if atype == "域名邮箱":
+        return [
+            ("✉️ 域名邮箱收件箱", "https://mail.ggb6.com/"),
+            ("🐙 GitHub 首页", "https://github.com/"),
+            ("💼 WorkBuddy 国际版", "https://www.workbuddy.ai/"),
+            ("🌐 出口 IP 检测", "https://ipinfo.io/json"),
+            ("🛡️ WebRTC 泄漏检测", "https://browserleaks.com/webrtc"),
+        ]
+    if atype == "workbuddy":
+        return [
+            ("💼 WorkBuddy 国际版", "https://www.workbuddy.ai/"),
+            ("🐙 GitHub 首页", "https://github.com/"),
+            ("🌐 出口 IP 检测", "https://ipinfo.io/json"),
+            ("🛡️ WebRTC 泄漏检测", "https://browserleaks.com/webrtc"),
+        ]
     return [
         ("🌐 出口 IP 检测", "https://ipinfo.io/json"),
         ("🛡️ WebRTC 泄漏检测", "https://browserleaks.com/webrtc"),
@@ -3081,6 +3120,26 @@ def _chrome_message_window_pid(profile_dir: Path) -> int:
         return 0
 
 
+def _camoufox_remote_window_pid(profile_dir: Path) -> int:
+    if sys.platform != "win32":
+        return 0
+    try:
+        from ctypes import wintypes
+
+        u32 = _get_bs_user32()
+        abs_prof = os.path.abspath(profile_dir)
+        hwnd = u32.FindWindowExW(None, None, f"Mozilla_camoufox_{abs_prof}_RemoteWindow", None)
+        if not hwnd:
+            hwnd = u32.FindWindowExW(None, None, f"Mozilla_firefox_{abs_prof}_RemoteWindow", None)
+        if not hwnd:
+            return 0
+        pid = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value or 0)
+    except Exception:
+        return 0
+
+
 def _is_windows_file_locked(path: Path) -> bool:
     """Return True if ``path`` cannot be opened with exclusive sharing (``FileShare.None``)."""
     try:
@@ -3127,13 +3186,28 @@ def _profile_has_active_lock(profile_dir: Path) -> bool:
     return True
 
 
+def _camoufox_profile_has_active_lock(camoufox_dir: Path) -> bool:
+    if not camoufox_dir.exists():
+        return False
+    cam_lock = camoufox_dir / "parent.lock"
+    if os.path.lexists(cam_lock):
+        if sys.platform != "win32" or _is_windows_file_locked(cam_lock):
+            return True
+    if sys.platform == "win32" and _camoufox_remote_window_pid(camoufox_dir) > 0:
+        return True
+    return False
+
+
 def is_profile_running(data_dir: str | Path, account_id: int) -> bool:
     """Return True if the isolated browser profile for ``account_id`` is actively running."""
     profile_dir = Path(data_dir) / "browsers" / f"acc_{int(account_id)}"
-    if not profile_dir.exists():
-        return False
-    if _profile_has_active_lock(profile_dir):
+    if profile_dir.exists() and _profile_has_active_lock(profile_dir):
         return True
+    camoufox_dir = get_camoufox_profile_directory(data_dir, int(account_id))
+    if _camoufox_profile_has_active_lock(camoufox_dir):
+        return True
+    if not profile_dir.exists() and not camoufox_dir.exists():
+        return False
     with _LAUNCHED_PIDS_LOCK:
         pids = list(_LAUNCHED_PIDS.get(int(account_id), []))
     if not pids:
@@ -3414,10 +3488,13 @@ def reset_rejected_login_session(
     authenticated-cookie guard keeps logged-in devices intact).
     """
     profile_dir = Path(data_dir) / "browsers" / f"acc_{int(account_id)}"
-    if not profile_dir.exists():
+    cam_dir = get_camoufox_profile_directory(data_dir, int(account_id))
+    if not profile_dir.exists() and not cam_dir.exists():
         return {"ok": True, "removed": [], "message": "尚无浏览器配置目录"}
-    if _profile_has_active_lock(profile_dir):
+    if _profile_has_active_lock(profile_dir) or _camoufox_profile_has_active_lock(cam_dir):
         return {"ok": False, "error": "该账号浏览器正在运行中，请先关闭浏览器窗口后再清理异常会话。"}
+    if not profile_dir.exists():
+        return {"ok": True, "removed": []}
     removed: list[str] = []
     for fname in ("DevToolsActivePort", "SingletonLock", "SingletonSocket", "SingletonCookie"):
         p = profile_dir / fname
@@ -3511,11 +3588,12 @@ def purge_legacy_google_profiles(
     data_dir: str | Path,
     accounts: list[dict] | None = None,
 ) -> dict:
-    """Purge legacy extension leftovers for Google profiles only (startup sweep).
+    """Purge legacy extension leftovers across all unified PurpleShield profiles (startup sweep).
 
-    Mirrors ``BrowserService.PurgeAllLegacyExtensionFolders`` but is restricted
-    to accounts explicitly listed with ``account_type == "google"`` so other
-    platforms keep their in-page toolbar extensions untouched.
+    All account platforms now share the exact same PurpleShield pure-native
+    multi-kernel architecture as Google, so stale ``fp_ext`` / ``_ag_fp_shield`` /
+    ``_gcp_sync_ext`` / ``DevToolsActivePort`` leftovers are swept safely across
+    every listed account without ever touching authenticated Cookies or user files.
     """
     result = {"scanned": 0, "cleaned": 0, "skipped": 0}
     if not accounts:
@@ -3525,11 +3603,10 @@ def purge_legacy_google_profiles(
         try:
             if not isinstance(account, dict):
                 continue
-            if str(account.get("account_type") or "").strip().lower() != "google":
-                continue
             acc_id = int(account.get("id") or 0)
             if acc_id <= 0:
                 continue
+            is_google = str(account.get("account_type") or "").strip().lower() == "google"
             result["scanned"] += 1
             profile_dir = base_data / "browsers" / f"acc_{acc_id}"
             if not profile_dir.exists() or _profile_has_active_lock(profile_dir):
@@ -3541,7 +3618,7 @@ def purge_legacy_google_profiles(
                     devtools_port.unlink()
                 except OSError:
                     pass
-            _remove_legacy_google_extension(profile_dir)
+            _remove_legacy_google_extension(profile_dir, clear_rejected_cookies=is_google)
             prefs_path = profile_dir / "Default" / "Preferences"
             if prefs_path.is_file():
                 try:
@@ -3814,7 +3891,7 @@ def _get_running_browser_proxy_info(
 
 
 def _list_running_profile_account_ids(data_dir: Path) -> set[int]:
-    """Return account IDs under ``data_dir`` whose browser profile currently holds an active lock."""
+    """Return account IDs under ``data_dir`` whose browser profile (Chromium or Camoufox) holds an active lock."""
     candidates: set[int] = set()
     base_path = Path(data_dir)
     base_key = str(base_path.resolve())
@@ -3834,16 +3911,31 @@ def _list_running_profile_account_ids(data_dir: Path) -> set[int]:
                             candidates.add(int(k))
         except Exception:
             pass
+    browsers_dir = base_path / "browsers"
+    try:
+        if browsers_dir.is_dir():
+            for child in browsers_dir.iterdir():
+                if not child.is_dir():
+                    continue
+                m = re.fullmatch(r"acc_(\d+)(?:_camoufox)?", child.name)
+                if m:
+                    candidates.add(int(m.group(1)))
+    except OSError:
+        pass
     active: set[int] = set()
     for aid in candidates:
-        pdir = base_path / "browsers" / f"acc_{aid}"
+        pdir = browsers_dir / f"acc_{aid}"
         if pdir.exists() and _profile_has_active_lock(pdir):
+            active.add(aid)
+            continue
+        cam_dir = get_camoufox_profile_directory(base_path, aid)
+        if _camoufox_profile_has_active_lock(cam_dir):
             active.add(aid)
     return active
 
 
 def rescue_offscreen_browser_windows(account_id: int, profile_dir: Path | None = None) -> None:
-    """Rescue visible Chrome/Edge windows for ``account_id`` that landed off-screen or minimized."""
+    """Rescue visible Chrome/Edge/Camoufox windows for ``account_id`` that landed off-screen or minimized."""
     if sys.platform != "win32":
         return
     try:
@@ -3852,9 +3944,13 @@ def rescue_offscreen_browser_windows(account_id: int, profile_dir: Path | None =
         with _LAUNCHED_PIDS_LOCK:
             pid_set = set(_LAUNCHED_PIDS.get(int(account_id), []))
         if profile_dir is not None:
-            msg_pid = _chrome_message_window_pid(Path(profile_dir))
+            pdir = Path(profile_dir)
+            msg_pid = _chrome_message_window_pid(pdir)
             if msg_pid > 0:
                 pid_set.add(msg_pid)
+            cam_pid = _camoufox_remote_window_pid(pdir)
+            if cam_pid > 0:
+                pid_set.add(cam_pid)
         if not pid_set:
             return
 
@@ -3880,7 +3976,10 @@ def rescue_offscreen_browser_windows(account_id: int, profile_dir: Path | None =
                 return True
             if user32.GetClassNameW(hwnd, cls_buf, len(cls_buf)) <= 0:
                 return True
-            if cls_buf.value != "Chrome_WidgetWin_1":
+            if not (
+                cls_buf.value.startswith("Chrome_WidgetWin_")
+                or cls_buf.value == "MozillaWindowClass"
+            ):
                 return True
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
@@ -3927,20 +4026,16 @@ def prepare_profile_dir(
     base_data = Path(data_dir)
     acc_id = int(account["id"])
     profile_dir = base_data / "browsers" / f"acc_{acc_id}"
-    ext_dir = profile_dir / "fp_ext"
     profile_dir.mkdir(parents=True, exist_ok=True)
 
-    # Google accounts always follow the PurpleShield pure-native path, even when
-    # a caller explicitly asks for the in-page toolbar engine.
+    # All account types share the unified PurpleShield pure-native flow
+    # (never generating legacy fp_ext extensions).
     is_google = (account.get("account_type") or "").strip().lower() == "google"
-    manual = bool(pure_native) or is_google
+    manual = True
     fp = account.get("fp_config") or generate_fingerprint_config(acc_id, account.get("account", ""))
     env_cfg = resolve_browser_env_config(fp, account, settings=settings)
 
-    if not manual:
-        _build_extension_files(ext_dir, fp, account)
-    else:
-        _remove_legacy_google_extension(profile_dir, clear_rejected_cookies=is_google)
+    _remove_legacy_google_extension(profile_dir, clear_rejected_cookies=is_google)
 
     if not _profile_has_active_lock(profile_dir):
         _write_chromium_preferences(
@@ -4064,7 +4159,6 @@ def resolve_browser_executable(
     cfg = settings if isinstance(settings, dict) else {}
     pref = str(cfg.get("preferred_browser") or "auto").strip().lower()
     custom_path = str(cfg.get("custom_browser_path") or "").strip()
-    is_google = (account_type or "").strip().lower() == "google"
 
     if pref == "custom":
         if custom_path and os.path.exists(custom_path):
@@ -4081,26 +4175,9 @@ def resolve_browser_executable(
             return edge, ""
         return None, "未在本机检测到 Microsoft Edge。"
 
-    # Default "auto": prefer official Chrome (via find_chromium_executable so monkeypatches apply).
-    # ``inpage_edge`` instead prefers Edge first so the in-page docked toolbar can run
-    # as a native ``--load-extension`` with zero CDP (no ``--remote-debugging-port``).
-    # Google accounts always keep the PurpleShield native order (Chrome first), matching
-    # ``BrowserService.ResolveBrowserExecutable`` auto mode.
-    engine_mode = str(cfg.get("browser_engine_mode") or "").strip().lower()
-    if engine_mode == "inpage_edge" and not is_google:
-        env_override = os.environ.get("KEYVAULT_BROWSER_PATH", "").strip()
-        if env_override and os.path.exists(env_override):
-            return env_override, ""
-        edge = detect_edge_path()
-        if edge:
-            return edge, ""
-        exe = find_chromium_executable()
-        if exe:
-            return exe, ""
-        if custom_path and os.path.exists(custom_path):
-            return custom_path, ""
-        return None, "未检测到 Chrome 或 Edge 浏览器"
-
+    # Default "auto": all account types follow the unified PurpleShield native
+    # order (official Chrome first via find_chromium_executable, then Edge, then
+    # custom fallback).
     exe = find_chromium_executable()
     if exe:
         return exe, ""
@@ -4116,6 +4193,8 @@ def get_target_url(account_type: str, settings: dict | None = None) -> str:
         return cfg_url or "https://myaccount.google.com/"
     if normalized == "域名邮箱":
         return "https://mail.ggb6.com/"
+    if normalized == "workbuddy":
+        return "https://www.workbuddy.ai/"
     if normalized in ("claude", "anthropic"):
         return "https://claude.ai/"
     return "https://chatgpt.com/"
@@ -4204,81 +4283,49 @@ def build_browser_launch_args(
     launch_bounds: tuple[int, int, int, int] | None = None,
     force_bounds: bool = False,
     debug_port: int | None = None,
+    extra_args: list[str] | None = None,
+    qr_extension_dir: str | None = None,
 ) -> list[str]:
     exe = exe_path or find_chromium_executable() or "chrome.exe"
     p_dir = Path(profile_dir).resolve()
-    ext_dir = (p_dir / "fp_ext").resolve()
     acc_id = int(account.get("id") or 1)
-    if debug_port is None:
-        debug_port = get_debug_port(acc_id)
 
     fp = account.get("fp_config") or generate_fingerprint_config(acc_id, account.get("account", ""))
-    proxy = (fp.get("proxy") or "").strip()
+    proxy_enabled = is_effective_proxy_enabled_for_account(account, settings)
+    proxy = (fp.get("proxy") or "").strip() if proxy_enabled else ""
     raw_target = (target_url or "").strip() or get_target_url(
         account.get("account_type", "ChatGPT"), settings=settings
     )
-    # Google accounts must never receive the legacy extension / CDP / hardening
-    # flags, even if a caller explicitly asks for the non-native engine.
-    is_google = (account.get("account_type") or "").strip().lower() == "google"
-    pure_native = bool(pure_native) or is_google
+    # All account platforms use the unified PurpleShield pure-native launch
+    # arguments (zero legacy fp_ext, zero CDP, zero hardening CLI flags).
+    pure_native = True
 
-    is_domain_email = (account.get("account_type") or "").strip() == "域名邮箱"
     env_cfg = resolve_browser_env_config(fp, account, settings=settings)
     eff_target_url = apply_url_language_hint(raw_target, env_cfg.get("locale"))
 
-    if pure_native:
-        # Pure C++ Native Launch Arguments (matches AccountManager PurpleShield):
-        # - Zero --load-extension / Zero --disable-extensions / Zero --disable-sync
-        # - Zero --remote-debugging-port / Zero --force-webrtc-ip-handling-policy CLI flag
-        # - Isolation & WebRTC & Accept-Language live natively in --user-data-dir Preferences.
-        args = [
-            exe,
-            f"--user-data-dir={p_dir}",
-            "--no-first-run",
-            "--no-default-browser-check",
-        ]
-        if force_bounds and launch_bounds and launch_bounds[2] > 0 and launch_bounds[3] > 0:
-            args.append(f"--window-position={launch_bounds[0]},{launch_bounds[1]}")
-            args.append(f"--window-size={launch_bounds[2]},{launch_bounds[3]}")
-        if env_cfg and env_cfg.get("enabled") and env_cfg.get("locale"):
-            args.append(f"--lang={env_cfg['locale']}")
-        _append_proxy_isolation_args(args, proxy, pure_native=True)
-        if eff_target_url and eff_target_url.lower() != "about:blank":
-            args.append(eff_target_url)
-        return args
-
-    # Explicit Legacy Extension Mode (kept only for backward compatibility when requested):
+    # Pure C++ Native Launch Arguments (matches AccountManager PurpleShield):
+    # - Zero --load-extension (unless Google explicitly opts into QR-SMS Helper)
+    # - Zero --remote-debugging-port / Zero --force-webrtc-ip-handling-policy CLI flag
+    # - Isolation & WebRTC & Accept-Language live natively in --user-data-dir Preferences.
     args = [
         exe,
         f"--user-data-dir={p_dir}",
-        f"--load-extension={ext_dir}",
+        "--no-first-run",
+        "--no-default-browser-check",
     ]
-    if enable_cdp and not is_domain_email:
-        args.append(f"--remote-debugging-port={debug_port}")
-        args.append("--remote-allow-origins=*")
     if force_bounds and launch_bounds and launch_bounds[2] > 0 and launch_bounds[3] > 0:
         args.append(f"--window-position={launch_bounds[0]},{launch_bounds[1]}")
         args.append(f"--window-size={launch_bounds[2]},{launch_bounds[3]}")
-    args.extend([
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-sync",
-        "--disable-save-password-bubble",
-        "--disable-background-networking",
-        "--disable-component-update",
-        "--disable-domain-reliability",
-        "--disk-cache-size=52428800",
-        "--media-cache-size=20971520",
-        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-        "--disable-features=WebRtcHideLocalIpsWithMdns,OptimizationHints,Translate,DisableLoadExtensionCommandLineSwitch",
-    ])
-    _append_proxy_isolation_args(args, proxy, pure_native=False)
-    if env_cfg and env_cfg.get("enabled"):
-        # Chromium only reads these on first launch; keep them before the URL
-        # so ``args[-1] == target_url`` stays true for callers and tests.
+    if env_cfg and env_cfg.get("enabled") and env_cfg.get("locale"):
         args.append(f"--lang={env_cfg['locale']}")
-        args.append(f"--accept-lang={','.join(env_cfg['languages'])}")
-    args.append(eff_target_url)
+    if qr_extension_dir:
+        args.append(f"--load-extension={qr_extension_dir}")
+    for extra in extra_args or []:
+        if extra and extra not in args:
+            args.append(extra)
+    _append_proxy_isolation_args(args, proxy, pure_native=True)
+    if eff_target_url and eff_target_url.lower() != "about:blank":
+        args.append(eff_target_url)
     return args
 
 
@@ -4457,6 +4504,9 @@ def _is_sidecar_port_url(proxy_url: str) -> bool:
     return bool(proxy_url) and (port == DEFAULT_SIDECAR_PROXY_PORT or 17900 <= port <= 17949)
 
 
+_ACTIVE_QR_SMS_HELPER_ACCOUNTS: dict[int, bool] = {}
+
+
 def launch_isolated_browser(
     data_dir: str | Path,
     account: dict,
@@ -4464,73 +4514,122 @@ def launch_isolated_browser(
     pure_native: bool | None = None,
     enable_cdp: bool = False,
     settings: dict | None = None,
+    *,
+    override_engine: str | None = None,
+    override_qr_sms_helper: bool | None = None,
+    force_restart_profile: bool = False,
+    force_external_legacy: bool = False,
 ) -> dict:
     account_type = (account.get("account_type") or "ChatGPT").strip()
     is_google = account_type.lower() == "google"
-    is_domain_email = account_type == "域名邮箱"
     is_claude = account_type == "Claude"
-
-    exe, exe_err = _call_supported(
-        resolve_browser_executable, settings, account_type=account_type
-    )
-    if not exe:
-        return {"ok": False, "error": exe_err or "未检测到 Chrome 或 Edge 浏览器"}
 
     acc_id = int(account.get("id") or 1)
     fp = dict(account.get("fp_config") or {})
-    proxy_url = (fp.get("proxy") or "").strip()
-    proxy_node = (fp.get("proxy_node") or "").strip()
     if not fp:
         fp = generate_fingerprint_config(acc_id, account.get("account", ""))
-        proxy_url = (fp.get("proxy") or "").strip()
-        proxy_node = (fp.get("proxy_node") or "").strip()
-    account = {**account, "fp_config": fp}
+    fp_dto = ensure_or_generate_fingerprint(
+        {
+            **account,
+            "id": acc_id,
+            "email": account.get("account", ""),
+            "region": account.get("reg_region", ""),
+            "browserLang": account.get("browser_lang") or fp.get("browser_lang") or "",
+            "fingerprintJson": account.get("fingerprint_json") or account.get("fingerprintJson") or "",
+            "fingerprint": account.get("fingerprint"),
+        }
+    )
 
-    if pure_native is not None:
-        use_pure_native = bool(pure_native)
-        engine_mode = (
-            "pure_native"
-            if use_pure_native
-            else str((settings or {}).get("browser_engine_mode") or "legacy_ext").strip().lower()
+    cfg = settings if isinstance(settings, dict) else {}
+    effective_engine = (
+        override_engine.strip().lower()
+        if override_engine and override_engine.strip()
+        else resolve_effective_engine(
+            account,
+            cfg,
+            fp_dto,
+            force_external_legacy=force_external_legacy,
+            has_chrome=bool(detect_chrome_path() or find_chromium_executable()),
+        )
+    )
+
+    enable_qr_sms_helper = False
+    qr_ext_dir: str | None = None
+    if is_google and not force_external_legacy:
+        if override_qr_sms_helper is not None:
+            enable_qr_sms_helper = bool(override_qr_sms_helper)
+        else:
+            enable_qr_sms_helper = bool(
+                cfg.get("enable_google_qr_sms_helper") or cfg.get("enableGoogleQrSmsHelper")
+            )
+        if enable_qr_sms_helper:
+            qr_ext_dir = ensure_qr_sms_extension_extracted(data_dir)
+            fp_path_for_ext = detect_fingerprint_chromium_path(
+                cfg.get("custom_browser_path") or cfg.get("customBrowserPath"), data_dir
+            )
+            if effective_engine != "fp_chromium":
+                if fp_path_for_ext:
+                    effective_engine = "fp_chromium"
+                elif effective_engine == "camoufox":
+                    return {
+                        "ok": False,
+                        "error": "Google QR 降级短信助手为 Chrome 插件，无法在 Camoufox (Firefox) 内核中加载。请先部署 FP-Chromium 内核或切换 Chromium 内核。",
+                    }
+
+    if effective_engine == "camoufox":
+        exe = detect_camoufox_path(
+            cfg.get("camoufox_path") or cfg.get("camoufoxPath"), data_dir
+        )
+        exe_err = (
+            ""
+            if exe
+            else "未检测到 Camoufox 指纹浏览器内核 (camoufox.exe)。请在「设置 -> 独立浏览器」中点击自动下载部署，或手动指定 camoufox.exe 路径。"
+        )
+    elif effective_engine == "fp_chromium":
+        exe = detect_fingerprint_chromium_path(
+            cfg.get("custom_browser_path") or cfg.get("customBrowserPath"), data_dir
+        )
+        exe_err = (
+            ""
+            if exe
+            else "未检测到 Fingerprint-Chromium 内核 (chrome.exe)。请部署内核或切换系统 Chrome/Edge 内核。"
+        )
+    elif effective_engine in ("chrome", "edge", "custom"):
+        exe, exe_err = _call_supported(
+            resolve_browser_executable,
+            {**cfg, "preferred_browser": effective_engine},
+            account_type=account_type,
         )
     else:
-        # Direct unit-test calls without settings must keep the historical
-        # pure-native behavior; only an explicit ``browser_engine_mode`` in a
-        # settings dict opts into the in-page toolbar engines.
-        if isinstance(settings, dict) and settings.get("browser_engine_mode"):
-            engine_mode = str(settings.get("browser_engine_mode")).strip().lower()
-        else:
-            engine_mode = "pure_native"
-        use_pure_native = engine_mode not in ("inpage_edge", "inpage_chrome_cdp", "legacy_ext")
+        exe, exe_err = _call_supported(
+            resolve_browser_executable, settings, account_type=account_type
+        )
+    if not exe:
+        return {"ok": False, "error": exe_err or "未检测到 Chrome 或 Edge 浏览器"}
 
-    # Google accounts always run the PurpleShield pure C++ native flow, no matter
-    # which in-page engine the global settings select (matches
-    # ``BrowserService.LaunchAccountBrowser`` which has no extension/CDP path).
-    if is_google:
-        use_pure_native = True
-        engine_mode = "pure_native"
+    proxy_enabled = is_effective_proxy_enabled_for_account(
+        {**account, "fp_config": fp}, settings=settings
+    )
+    proxy_url = (fp.get("proxy") or "").strip() if proxy_enabled else ""
+    proxy_node = (fp.get("proxy_node") or "").strip() if proxy_enabled else ""
+    account = {**account, "fp_config": fp}
 
-    # ``inpage_edge`` runs the toolbar as a native Edge extension with zero CDP;
-    # when the resolved binary is actually Chrome (fallback or forced), it
-    # degrades to the silent CDP injector (never calls ``Runtime.enable``).
+    # All account types now run the unified PurpleShield pure-native browser
+    # architecture (zero legacy fp_ext extension, zero CDP remote debugging).
+    use_pure_native = True
+    engine_mode = "pure_native"
     exe_lower = (exe or "").lower()
-    is_edge_exe = ("msedge" in exe_lower) or ("microsoft edge" in exe_lower)
-    if use_pure_native or is_domain_email:
-        effective_cdp = False
-    elif engine_mode == "inpage_chrome_cdp":
-        effective_cdp = True
-    elif engine_mode == "inpage_edge":
-        effective_cdp = not is_edge_exe
-    else:
-        effective_cdp = bool(enable_cdp)
-    resolved_debug_port = get_debug_port(acc_id) if effective_cdp else None
+    effective_cdp = False
+    resolved_debug_port = None
 
     node_switch_res = {"ok": True, "switched": False}
     if is_claude:
-        guard = _ensure_claude_proxy(
+        guard = _call_supported(
+            _ensure_claude_proxy,
             account,
             proxy_url=proxy_url,
             proxy_node=proxy_node,
+            data_dir=Path(data_dir),
         )
         if not guard.get("ok"):
             return {"ok": False, "error": guard.get("error", "Claude 账号代理校验失败")}
@@ -4577,17 +4676,20 @@ def launch_isolated_browser(
     launch_env = os.environ.copy()
     env_cfg = resolve_browser_env_config(fp, account, settings=settings)
     if env_cfg.get("enabled"):
+        # Unified PurpleShield native flow: set only ``TZ`` and never inject
+        # extra ``LANG`` / ``LC_ALL`` process variables into browser subprocesses.
         launch_env["TZ"] = env_cfg["timezone"]
-        # Google runs stock Windows Chrome: the native C# flow only sets ``TZ``
-        # and never injects extra ``LANG`` / ``LC_ALL`` process variables.
-        if not is_google:
-            launch_env["LANG"] = f"{env_cfg['locale'].replace('-', '_')}.UTF-8"
-            launch_env["LC_ALL"] = launch_env["LANG"]
 
     profile_root = Path(data_dir) / "browsers" / f"acc_{acc_id}"
-    running_before_launch = _profile_has_active_lock(profile_root)
-    if running_before_launch and proxy_node and proxy_url:
-        prev_info = _get_running_browser_proxy_info(Path(data_dir), acc_id, profile_root)
+    cam_dir_root = get_camoufox_profile_directory(data_dir, acc_id)
+    active_profile_root = cam_dir_root if effective_engine == "camoufox" else profile_root
+    running_before_launch = (
+        _camoufox_profile_has_active_lock(cam_dir_root)
+        if effective_engine == "camoufox"
+        else _profile_has_active_lock(profile_root)
+    )
+    if running_before_launch and proxy_node and proxy_url and not force_restart_profile:
+        prev_info = _get_running_browser_proxy_info(Path(data_dir), acc_id, active_profile_root)
         prev_proxy = str((prev_info or {}).get("proxy") or "").strip()
         if prev_proxy and prev_proxy != proxy_url:
             return {
@@ -4603,20 +4705,205 @@ def launch_isolated_browser(
     force_bounds = False
     launch_bounds: tuple[int, int, int, int] | None = None
     launch_target = target_url
+    launch_extra_args: list[str] = []
+
+    if effective_engine == "camoufox":
+        cam_dir = cam_dir_root
+        cam_dir.mkdir(parents=True, exist_ok=True)
+        cam_running = _camoufox_profile_has_active_lock(cam_dir)
+        if cam_running and force_restart_profile:
+            with _LAUNCHED_PIDS_LOCK:
+                t_pids = list(_LAUNCHED_PIDS.get(acc_id, []))
+            close_chromium_profile_and_wait(
+                cam_dir,
+                _camoufox_profile_has_active_lock,
+                message_pid=_camoufox_remote_window_pid(cam_dir),
+                tracked_pids=t_pids,
+            )
+            cam_running = _camoufox_profile_has_active_lock(cam_dir)
+        eff_lang = (env_cfg or {}).get("locale") or fp_dto.get("locale") or "en-US"
+        fp_for_cam = dict(fp_dto)
+        if (
+            str(fp_for_cam.get("timezoneMode") or "").strip().lower() != "custom"
+            and env_cfg
+            and env_cfg.get("timezone")
+        ):
+            fp_for_cam["timezone"] = env_cfg["timezone"]
+        fp_summary = f"#{fp_for_cam['seed']} · {fp_for_cam['os']} · {fp_for_cam['gpuShortLabel']} · {fp_for_cam['timezone']}"
+        cam_proxy_arg = ""
+        if proxy_enabled and proxy_url:
+            try:
+                from src.maintenance_service import resolve_proxy_for_chromium_and_urllib
+
+                resolved_cam_proxy = resolve_proxy_for_chromium_and_urllib(proxy_url)
+                cam_proxy_arg = str(
+                    resolved_cam_proxy.get("chromium_proxy")
+                    or resolved_cam_proxy.get("chromium_arg")
+                    or proxy_url
+                ).strip()
+            except Exception:
+                cam_proxy_arg = proxy_url
+        if cam_running:
+            existing_pid = _camoufox_remote_window_pid(cam_dir)
+            if not existing_pid:
+                with _LAUNCHED_PIDS_LOCK:
+                    tracked = list(_LAUNCHED_PIDS.get(acc_id, []))
+                for cand_pid in reversed(tracked):
+                    if _is_process_alive(cand_pid):
+                        existing_pid = int(cand_pid)
+                        break
+            if sys.platform == "win32":
+                try:
+                    from src.browser_window import BrowserWindows
+
+                    bw = BrowserWindows()
+                    hwnds = bw.windows_for_profile(cam_dir, pid=existing_pid)
+                    if hwnds:
+                        bw.focus_window(hwnds[0])
+                except Exception:
+                    pass
+            return {
+                "ok": True,
+                "already_running": True,
+                "profile_dir": str(cam_dir),
+                "fp_config": fp,
+                "runtime_proxy": proxy_url if proxy_enabled else "",
+                "active_proxy_node": str(node_switch_res.get("node") or proxy_node),
+                "proxy_slot": node_switch_res.get("slot"),
+                "env_cfg": env_cfg,
+                "node_switched": node_switch_res.get("switched", False),
+                "engine": "camoufox",
+                "exe_path": exe,
+                "fp_summary": fp_summary,
+                "kernel_engine": "camoufox",
+                "pure_native": True,
+                "inpage_toolbar": False,
+                "browser_engine_mode": "camoufox",
+                "zero_cdp": True,
+                "manual_login": True,
+                "pid": existing_pid,
+            }
+        prepare_camoufox_profile_metadata(
+            cam_dir,
+            {**account, "email": account.get("account", ""), "region": account.get("reg_region", "")},
+            fp_for_cam,
+            cam_proxy_arg,
+            effective_lang=eff_lang,
+        )
+        for k in [key for key in list(launch_env.keys()) if key.upper().startswith("CAMOU_CONFIG")]:
+            launch_env.pop(k, None)
+        chunks = build_camoufox_config_chunks(fp_for_cam, account, effective_lang=eff_lang)
+        for idx, chunk in enumerate(chunks, 1):
+            launch_env[f"CAMOU_CONFIG_{idx}"] = chunk
+        cam_args = [exe, "--profile", str(cam_dir), "--no-remote"]
+        eff_cam_url = (launch_target or "").strip() or get_target_url(account_type, settings=settings)
+        eff_cam_url = apply_url_language_hint(eff_cam_url, eff_lang)
+        if eff_cam_url and eff_cam_url.lower() != "about:blank":
+            cam_args.append(eff_cam_url)
+        try:
+            browser_process = subprocess.Popen(
+                cam_args,
+                cwd=str(Path(exe).parent),
+                close_fds=True,
+                env=launch_env,
+            )
+            try:
+                exit_code = browser_process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                exit_code = None
+            if exit_code:
+                return {"ok": False, "error": f"Camoufox 启动后立即退出（退出码 {exit_code}）。"}
+            proc_pid = _camoufox_remote_window_pid(cam_dir) or getattr(browser_process, "pid", None)
+            _record_active_browser_proxy(
+                Path(data_dir), acc_id, proxy_url, str(node_switch_res.get("node") or proxy_node),
+                pid=proc_pid if isinstance(proc_pid, int) else 0,
+            )
+            if isinstance(proc_pid, int) and proc_pid > 0:
+                _record_launched_pid(acc_id, proc_pid)
+                if sys.platform == "win32":
+                    def _rescue_cam_later():
+                        for delay in (0.45, 1.1):
+                            time.sleep(delay)
+                            rescue_offscreen_browser_windows(acc_id, profile_dir=cam_dir)
+
+                    threading.Thread(target=_rescue_cam_later, daemon=True).start()
+            return {
+                "ok": True,
+                "profile_dir": str(cam_dir),
+                "fp_config": fp,
+                "runtime_proxy": proxy_url if proxy_enabled else "",
+                "active_proxy_node": str(node_switch_res.get("node") or proxy_node),
+                "proxy_slot": node_switch_res.get("slot"),
+                "env_cfg": env_cfg,
+                "node_switched": node_switch_res.get("switched", False),
+                "engine": "camoufox",
+                "exe_path": exe,
+                "fp_summary": fp_summary,
+                "kernel_engine": "camoufox",
+                "pure_native": True,
+                "inpage_toolbar": False,
+                "browser_engine_mode": "camoufox",
+                "zero_cdp": True,
+                "manual_login": True,
+                "pid": proc_pid if isinstance(proc_pid, int) else 0,
+            }
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    if effective_engine == "fp_chromium":
+        major_ver = try_get_executable_major_version(exe)
+        fp_for_args = dict(fp_dto)
+        if (
+            str(fp_for_args.get("timezoneMode") or "").strip().lower() != "custom"
+            and env_cfg
+            and env_cfg.get("timezone")
+        ):
+            fp_for_args["timezone"] = env_cfg["timezone"]
+        launch_extra_args.extend(build_fingerprint_chromium_args(fp_for_args, major_ver))
+
+    msg_pid = _chrome_message_window_pid(profile_root)
+    qr_changed = False
+    if is_google:
+        has_prev_qr = acc_id in _ACTIVE_QR_SMS_HELPER_ACCOUNTS
+        prev_qr = _ACTIVE_QR_SMS_HELPER_ACCOUNTS.get(acc_id, False)
+        if not has_prev_qr and msg_pid > 0:
+            prev_qr = is_running_profile_using_qr_helper(profile_root, message_pid=msg_pid)
+            has_prev_qr = True
+        qr_changed = has_prev_qr and (prev_qr != enable_qr_sms_helper)
+    if (msg_pid > 0 or _profile_has_active_lock(profile_root)) and (
+        force_restart_profile or qr_changed
+    ):
+        with _LAUNCHED_PIDS_LOCK:
+            t_pids = list(_LAUNCHED_PIDS.get(acc_id, []))
+        close_chromium_profile_and_wait(
+            profile_root,
+            _profile_has_active_lock,
+            message_pid=msg_pid,
+            tracked_pids=t_pids,
+        )
 
     def open_profile(profile_dir: Path) -> subprocess.Popen:
+        eff_target = launch_target
+        if is_google and enable_qr_sms_helper:
+            eff_target = wrap_cloud_console_cold_start_url_for_qr_helper(
+                eff_target or get_target_url(account_type, settings=settings),
+                True,
+                not running_before_launch,
+            )
         args = _call_supported(
             build_browser_launch_args,
             account,
             profile_dir,
             exe_path=exe,
-            target_url=launch_target,
-            pure_native=use_pure_native,
-            enable_cdp=effective_cdp,
+            target_url=eff_target,
+            pure_native=True,
+            enable_cdp=False,
             settings=settings,
             launch_bounds=launch_bounds,
             force_bounds=force_bounds,
-            debug_port=resolved_debug_port,
+            debug_port=None,
+            extra_args=launch_extra_args,
+            qr_extension_dir=qr_ext_dir if (is_google and enable_qr_sms_helper) else None,
         )
         return subprocess.Popen(
             args,
@@ -4626,43 +4913,31 @@ def launch_isolated_browser(
         )
 
     try:
-        if use_pure_native:
-            with _profile_launch_lock:
-                if not _remove_legacy_google_extension(profile_root, clear_rejected_cookies=is_google):
-                    return {
-                        "ok": False,
-                        "manual_login": True,
-                        "profile_cleanup_pending": True,
-                        "error": "旧登录助手待清理。请关闭该账号的浏览器窗口后重试。",
-                    }
-                already_running = _profile_has_active_lock(profile_root)
-                if not already_running:
-                    force_bounds, launch_bounds = restore_or_sanitize_window_placement(profile_root, acc_id)
-                    profile_dir = _call_supported(
-                        prepare_profile_dir,
-                        data_dir,
-                        account,
-                        pure_native=True,
-                        settings=settings,
-                    )
-                else:
-                    # An already-open profile keeps its Preferences/Bookmarks/window
-                    # placement untouched; Google also skips re-appending the start URL
-                    # unless the caller explicitly requested one (BrowserService.cs:516).
-                    profile_dir = profile_root
-                    if is_google and not (target_url or "").strip():
-                        launch_target = "about:blank"
-                browser_process = open_profile(profile_dir)
-        else:
-            if not _profile_has_active_lock(profile_root):
+        with _profile_launch_lock:
+            if not _remove_legacy_google_extension(profile_root, clear_rejected_cookies=is_google):
+                return {
+                    "ok": False,
+                    "manual_login": True,
+                    "profile_cleanup_pending": True,
+                    "error": "旧登录助手待清理。请关闭该账号的浏览器窗口后重试。",
+                }
+            already_running = _profile_has_active_lock(profile_root)
+            if not already_running:
                 force_bounds, launch_bounds = restore_or_sanitize_window_placement(profile_root, acc_id)
-            profile_dir = _call_supported(
-                prepare_profile_dir,
-                data_dir,
-                account,
-                pure_native=False,
-                settings=settings,
-            )
+                profile_dir = _call_supported(
+                    prepare_profile_dir,
+                    data_dir,
+                    account,
+                    pure_native=True,
+                    settings=settings,
+                )
+            else:
+                # An already-open profile keeps its Preferences/Bookmarks/window
+                # placement untouched and skips re-appending the default start URL
+                # unless the caller explicitly requested one (unified across all types).
+                profile_dir = profile_root
+                if not (target_url or "").strip():
+                    launch_target = "about:blank"
             browser_process = open_profile(profile_dir)
 
         try:
@@ -4692,13 +4967,13 @@ def launch_isolated_browser(
 
                 threading.Thread(target=_rescue_later, daemon=True).start()
 
-        # Unified Zero-CDP mode: the silent CDP injector (never calls
-        # ``Runtime.enable``) only starts when the resolved engine actually
-        # needs it; ``域名邮箱`` always stays Zero-CDP.
-        if effective_cdp and not is_domain_email and resolved_debug_port is not None:
-            _start_cdp_injector(resolved_debug_port, profile_dir)
-
-        engine_name = "Chrome" if "chrome" in exe_lower else ("Edge" if "msedge" in exe_lower else Path(exe).stem)
+        engine_name = (
+            "fp_chromium"
+            if effective_engine == "fp_chromium"
+            else ("Chrome" if "chrome" in exe_lower else ("Edge" if "msedge" in exe_lower else Path(exe).stem))
+        )
+        if is_google:
+            _ACTIVE_QR_SMS_HELPER_ACCOUNTS[acc_id] = bool(enable_qr_sms_helper)
         return {
             "ok": True,
             "profile_dir": str(profile_dir),
@@ -4709,11 +4984,14 @@ def launch_isolated_browser(
             "env_cfg": env_cfg,
             "node_switched": node_switch_res.get("switched", False),
             "engine": engine_name,
-            "pure_native": use_pure_native,
-            "inpage_toolbar": not use_pure_native,
+            "exe_path": exe,
+            "fp_summary": f"#{fp_dto['seed']} · {fp_dto['os']} · {fp_dto['gpuShortLabel']} · {fp_dto['timezone']}",
+            "pure_native": True,
+            "inpage_toolbar": False,
             "browser_engine_mode": engine_mode,
-            "zero_cdp": bool(use_pure_native or not effective_cdp or is_domain_email),
-            "manual_login": use_pure_native,
+            "kernel_engine": effective_engine if effective_engine != "auto" else engine_name.lower(),
+            "zero_cdp": True,
+            "manual_login": True,
             "pid": proc_pid if isinstance(proc_pid, int) else 0,
         }
     except Exception as e:
@@ -4730,8 +5008,14 @@ def _proxy_port_of(proxy_url: str) -> int:
         return 0
 
 
-def _ensure_claude_proxy(account: dict, *, proxy_url: str, proxy_node: str) -> dict:
-    """Guarantee a live proxy for Claude before launching Chromium.
+def _ensure_claude_proxy(
+    account: dict,
+    *,
+    proxy_url: str,
+    proxy_node: str,
+    data_dir: Path | None = None,
+) -> dict:
+    """Guarantee a live proxy for Claude before launching any browser kernel.
 
     Anthropic blocks direct datacenter/residential IPs and HK/CN/RU exits, so a
     Claude profile must never fall back to a direct connection. The guard
@@ -4741,6 +5025,7 @@ def _ensure_claude_proxy(account: dict, *, proxy_url: str, proxy_node: str) -> d
     from src.sidecar_proxy import SIDECAR_GROUP_NAME, get_sidecar_proxy_manager
 
     acc_id = int(account.get("id") or 1)
+    active_ids = _list_running_profile_account_ids(Path(data_dir)) if data_dir is not None else None
     result: dict = {
         "ok": True,
         "proxy_url": proxy_url,
@@ -4786,6 +5071,7 @@ def _ensure_claude_proxy(account: dict, *, proxy_url: str, proxy_node: str) -> d
                 target_node,
                 isolate_slot=True,
                 account_id=acc_id,
+                active_account_ids=active_ids,
             )
             if switch.get("ok") and str(switch.get("proxy_url") or "").strip():
                 result["proxy_url"] = str(switch["proxy_url"]).strip()
@@ -4846,6 +5132,7 @@ def _ensure_claude_proxy(account: dict, *, proxy_url: str, proxy_node: str) -> d
             proxy_node,
             isolate_slot=True,
             account_id=acc_id,
+            active_account_ids=active_ids,
         )
         if not switch.get("ok"):
             return {

@@ -112,7 +112,7 @@
       </header>
 
       <!-- Toolbar: 次级菜单（平台分段 + 全状态可选原生下拉筛选 + 搜索框 + 视图切换） -->
-      <section class="toolbar">
+      <section class="toolbar" id="kv-toolbar">
         <div class="filter-group">
           <!-- 平台下拉筛选（由字典表动态驱动，支持添加 WorkBuddy, Qcoder 等） -->
           <div class="health-select-wrap">
@@ -221,6 +221,14 @@
           <button class="btn btn-primary" id="workbuddy-start" onclick="startWorkBuddyQueue()" disabled>批量注册WorkBuddy</button>
         </span>
         <p>点击「🌐 启动浏览器」打开邮箱的专属浏览器 · 点击卡片「邮件码」或上方刷新按需查信（静默刷新默认关闭，可按需开启）· 每 2 个邮箱收到验证码自动换下一节点</p>
+      </section>
+      <section id="google-workbench-host" class="google-workbench-host" style="display: none;" aria-label="Google 账号维护工作台">
+        <iframe
+          id="google-workbench-frame"
+          class="google-workbench-frame"
+          title="Google 账号维护工作台"
+          src="about:blank"
+        ></iframe>
       </section>
       <div id="accounts-container" class="accounts-grid"></div>
 
@@ -579,6 +587,42 @@
           </div>
         </div>
 
+        <!-- Google manual proxy opt-in banner -->
+        <div class="node-claude-hint" id="node-google-hint" style="display: none;">
+          <div class="claude-hint-icon">🌐</div>
+          <div class="claude-hint-text" style="flex:1;">
+            <strong>Google 账号浏览器代理（默认关闭 · 手动启用后生效）</strong>
+            <p>Google 账号默认直连本机网络，不自动开启代理；如需使用下方订阅节点，请先勾选开启单号代理开关。</p>
+            <label class="switch-row" style="margin-top: 6px;">
+              <input type="checkbox" id="node-google-proxy-enabled" />
+              <span class="switch-slider"></span>
+              <span class="switch-text">为该 Google 账号手动启用浏览器代理</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Unified Per-Account Browser Kernel & Profile Actions (Same PurpleShield Engine for All Platforms) -->
+        <div class="node-kernel-bar" id="node-kernel-bar">
+          <div class="node-kernel-select-col">
+            <label for="node-kernel-mode">🧬 账号专属浏览器内核（全平台统一紫盾方案）</label>
+            <select id="node-kernel-mode" class="port-select" onchange="onNodeKernelModeChange(this.value)">
+              <option value="default">跟随全局设置（默认）</option>
+              <option value="chrome">🛡️ 官方 Chrome 纯净物理隔离</option>
+              <option value="camoufox">🦊 Camoufox 开源 C++ 指纹内核</option>
+              <option value="fp_chromium">🧬 Fingerprint-Chromium 开源指纹内核</option>
+              <option value="edge">Microsoft Edge 纯净物理隔离</option>
+            </select>
+          </div>
+          <div class="node-kernel-actions">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-node-open-profile" onclick="onClickNodeOpenProfileFolder()" title="打开该账号的浏览器隔离档案目录">
+              📂 档案目录
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-node-clear-cache" onclick="onClickNodeClearProfileCache()" title="清理该账号的浏览器缓存目录（需先关闭浏览器）">
+              🧹 清缓存
+            </button>
+          </div>
+        </div>
+
         <!-- Port Selection & Custom Proxy URL -->
         <div class="form-grid-2">
           <div class="form-group">
@@ -651,31 +695,25 @@
       </div>
 
       <div class="modal-body settings-modal-body">
-        <!-- Floating Pill Tabs Navigation -->
+        <!-- Floating Pill Tabs Navigation (Unified 4 Tabs) -->
         <div class="settings-nav-wrapper">
           <div class="settings-tabs-nav">
             <button class="settings-tab-btn active" data-tab="general" onclick="switchSettingsTab('general')">
-              <span class="tab-emoji">⚙️</span><span>常用设置</span>
+              <span class="tab-emoji">⚙️</span><span>常规与偏好</span>
             </button>
-            <button class="settings-tab-btn" data-tab="dict-account_type" onclick="switchSettingsTab('dict-account_type')">
-              <span class="tab-emoji">🤖</span><span>账号类型</span>
+            <button class="settings-tab-btn" data-tab="browser" onclick="switchSettingsTab('browser')">
+              <span class="tab-emoji">🌐</span><span>浏览器与内核</span>
             </button>
-            <button class="settings-tab-btn" data-tab="dict-device_tag" onclick="switchSettingsTab('dict-device_tag')">
-              <span class="tab-emoji">📱</span><span>设备标记</span>
+            <button class="settings-tab-btn" data-tab="backup" onclick="switchSettingsTab('backup')">
+              <span class="tab-emoji">💾</span><span>备份与安全</span>
             </button>
-            <button class="settings-tab-btn" data-tab="dict-health_status" onclick="switchSettingsTab('dict-health_status')">
-              <span class="tab-emoji">🟢</span><span>可用状态</span>
-            </button>
-            <button class="settings-tab-btn" data-tab="dict-antigravity_tier" onclick="switchSettingsTab('dict-antigravity_tier')">
-              <span class="tab-emoji">💎</span><span>Pro 选项</span>
-            </button>
-            <button class="settings-tab-btn" data-tab="attrs" onclick="switchSettingsTab('attrs')">
-              <span class="tab-emoji">🧩</span><span>属性与平台绑定</span>
+            <button class="settings-tab-btn" data-tab="dicts" onclick="switchSettingsTab('dicts')">
+              <span class="tab-emoji">🧩</span><span>字典与属性</span>
             </button>
           </div>
         </div>
 
-        <!-- Tab 1: General Settings Pane -->
+        <!-- Tab 1: General & Preferences Pane -->
         <div class="settings-tab-pane active" id="pane-general">
           <div class="settings-section">
             <div class="settings-section-head">
@@ -726,101 +764,32 @@
           <div class="settings-section" style="margin-top: 14px;">
             <div class="settings-section-head">
               <span class="sec-dot dot-green"></span>
-              <h3 class="settings-section-title">本地存储与数据安全</h3>
+              <h3 class="settings-section-title">安全遮罩、出号模板与 2FA 保护</h3>
             </div>
-            <div class="security-card-grid">
-              <div class="sec-mini-card">
-                <span class="sec-mini-icon">🗄️</span>
-                <div class="sec-mini-text">
-                  <strong>SQLite 3 高速引擎</strong>
-                  <span>WAL 并发无锁读写，秒级落盘</span>
-                </div>
-              </div>
-              <div class="sec-mini-card">
-                <span class="sec-mini-icon">🛡️</span>
-                <div class="sec-mini-text">
-                  <strong>100% 隐私本地驻留</strong>
-                  <span>密码与 2FA 纯本地加密，绝不上云</span>
-                </div>
-              </div>
-              <div class="sec-mini-card">
-                <span class="sec-mini-icon">🌐</span>
-                <div class="sec-mini-text">
-                  <strong>独立浏览器档案</strong>
-                  <span>每个账号分别保存浏览器数据</span>
-                </div>
+            <div class="form-group">
+              <label for="set-default-export-template">单号「拷串」默认导出格式模板</label>
+              <input type="text" id="set-default-export-template" class="settings-input font-mono" placeholder="{email}----{password}----{twoFaSecret}" />
+              <div class="settings-chip-row">
+                <button type="button" class="btn btn-secondary btn-xs" onclick="setExportTplPreset('{email}----{password}----{twoFaSecret}')">账号----密码----2FA</button>
+                <button type="button" class="btn btn-secondary btn-xs" onclick="setExportTplPreset('{email}----{password}----{recoveryEmail}----{twoFaSecret}')">账号----密码----辅邮----2FA</button>
               </div>
             </div>
-          </div>
-
-          <div class="settings-section" style="margin-top: 14px;">
-            <div class="settings-section-head">
-              <span class="sec-dot dot-blue"></span>
-              <h3 class="settings-section-title">账号浏览器</h3>
-            </div>
-            <div class="form-grid-2">
-              <div class="form-group">
-                <label for="set-preferred-browser">首选浏览器</label>
-                <div class="settings-select-wrap">
-                  <select id="set-preferred-browser" class="settings-select" onchange="onPreferredBrowserChange()">
-                    <option value="auto">自动选择（优先 Chrome）</option>
-                    <option value="chrome">强制 Google Chrome</option>
-                    <option value="edge">强制 Microsoft Edge</option>
-                    <option value="custom">自定义可执行文件路径</option>
-                  </select>
-                </div>
-              </div>
-            </div>
-            <div style="font-size:11.5px;color:var(--text-muted);margin-top:6px;line-height:1.45;">
-              每个账号沿用独立的浏览器档案。Windows 登录工具条随对应的浏览器窗口显示。
-            </div>
-            <div class="form-group" id="set-custom-browser-group" style="display: none; margin-top: 10px;">
-              <label for="set-custom-browser-path">自定义浏览器路径</label>
-              <div style="display:flex;gap:8px;align-items:center;">
-                <input type="text" id="set-custom-browser-path" class="settings-input" placeholder="C:\Program Files\Google\Chrome\Application\chrome.exe" />
-                <button type="button" class="btn btn-secondary btn-sm" onclick="onClickPickBrowserExe()">浏览...</button>
-              </div>
-            </div>
-            <div class="form-grid-2" style="margin-top: 10px;">
-              <div class="form-group">
-                <label for="set-browser-lang">默认浏览器语言 (Accept-Language)</label>
-                <div class="settings-select-wrap">
-                  <select id="set-browser-lang" class="settings-select">
-                    <option value="match_region">自动匹配代理/注册地区 (推荐)</option>
-                    <option value="en-US">English (US) · en-US</option>
-                    <option value="en-GB">English (UK) · en-GB</option>
-                    <option value="ja-JP">日本語 · ja-JP</option>
-                    <option value="zh-TW">繁體中文 · zh-TW</option>
-                    <option value="zh-CN">简体中文 · zh-CN</option>
-                    <option value="system">跟随宿主机系统语言</option>
-                  </select>
-                </div>
-              </div>
-              <div class="form-group">
-                <label for="set-default-start-url">Google 养号默认启动页</label>
-                <div class="settings-select-wrap">
-                  <select id="set-default-start-url" class="settings-select">
-                    <option value="https://myaccount.google.com/">Google 账号中心 (myaccount · 推荐)</option>
-                    <option value="https://mail.google.com/">Gmail 邮箱 (mail.google.com)</option>
-                    <option value="https://www.google.com/">Google 首页 (www.google.com)</option>
-                    <option value="about:blank">空白页 (about:blank)</option>
-                  </select>
-                </div>
-              </div>
-            </div>
-            <div class="form-grid-2" style="margin-top: 10px;">
-              <div class="form-group" style="display:flex;flex-direction:column;justify-content:center;gap:8px;">
-                <label class="switch-row" title="启动浏览器后后台检测出口 IP，并与宿主机系统时区比对，偏差 >= 1 小时在悬浮栏告警">
-                  <input type="checkbox" id="set-auto-probe-geo" checked />
-                  <span class="switch-slider"></span>
-                  <span class="switch-text">开窗自动检测出口 IP 与时区差告警</span>
-                </label>
-                <label class="switch-row" title="拦截 Antigravity / Claude Code / ChatGPT 外部登录验证链接，防止 Edge 抢跑，直接路由进隔离浏览器">
-                  <input type="checkbox" id="set-url-interception" />
-                  <span class="switch-slider"></span>
-                  <span class="switch-text">🔗 Windows 外链智能接管 (防默认浏览器抢跑)</span>
-                </label>
-              </div>
+            <div class="form-group" style="display:flex;flex-direction:column;gap:8px;margin-top:12px;">
+              <label class="switch-row">
+                <input type="checkbox" id="set-smart-totp-copy" checked />
+                <span class="switch-slider"></span>
+                <span class="switch-text">2FA 临界秒防过期保护（剩余 ≤ 2 秒自动复制下一周期验证码）</span>
+              </label>
+              <label class="switch-row">
+                <input type="checkbox" id="set-mask-sensitive" checked />
+                <span class="switch-slider"></span>
+                <span class="switch-text">主界面防窥遮罩（默认隐藏密码与密钥明文，一键复制仍复制真实值）</span>
+              </label>
+              <label class="switch-row">
+                <input type="checkbox" id="set-mask-email" />
+                <span class="switch-slider"></span>
+                <span class="switch-text">截图防窥 · 脱敏显示邮箱账号前缀（点击复制仍复制真实邮箱）</span>
+              </label>
             </div>
           </div>
 
@@ -831,9 +800,266 @@
             </div>
             <div class="maintenance-bar-row">
               <span class="maintenance-bar-desc">当前偏移量：<strong id="lbl-totp-offset">0 秒</strong>（与 Google 服务器响应头比对）</span>
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-sync-google-time" onclick="onClickSyncGoogleTime()">
-                ⏱️ 与 Google 服务器同步时间
-              </button>
+              <div style="display:flex;gap:8px;align-items:center;">
+                <input type="number" id="set-totp-offset-seconds" class="settings-input" style="width:92px;" value="0" title="手动微调偏移秒数" />
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-sync-google-time" onclick="onClickSyncGoogleTime()">
+                  ⏱️ 与 Google 服务器同步
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-footer">
+            <button type="button" class="btn btn-secondary btn-close-settings" onclick="closeSettingsModal()">关闭</button>
+            <button type="button" class="btn btn-primary btn-save-settings" onclick="saveGeneralSettings()">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.5">
+                <polyline points="20 6 9 17 4 12"></polyline>
+              </svg>
+              <span>保存全部设置</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Tab 2: Browser, Kernels, Proxy Policy & Google Helpers Pane -->
+        <div class="settings-tab-pane" id="pane-browser" style="display: none;">
+          <div class="settings-section">
+            <div class="settings-section-head">
+              <span class="sec-dot dot-blue"></span>
+              <h3 class="settings-section-title">浏览器代理策略与防风控守护</h3>
+            </div>
+            <div class="settings-callout">
+              <div class="settings-callout-row">
+                <label class="switch-row" style="flex:1;">
+                  <input type="checkbox" id="set-google-proxy-enabled" />
+                  <span class="switch-slider"></span>
+                  <span class="switch-text">
+                    <strong>🌐 Google 账号默认启用浏览器代理（默认关闭 · 仅手动开启）</strong>
+                  </span>
+                </label>
+                <span class="kernel-status-pill" id="lbl-google-proxy-state">默认直连</span>
+              </div>
+              <p class="settings-callout-desc">
+                关闭状态下，Google 账号启动浏览器直连本机网络；您也可在单个 Google 账号的「环境设置」或「节点锁定」弹窗中按需单独勾选开启。非 Google 平台（ChatGPT / Claude / 域名邮箱 / WorkBuddy）继续保持严格独立节点隔离不变。
+              </p>
+            </div>
+            <div class="form-group" style="display:flex;flex-direction:column;gap:8px;margin-top:12px;">
+              <label class="switch-row" title="启动浏览器后后台检测出口 IP，并与宿主机系统时区比对，偏差 >= 1 小时在悬浮栏告警">
+                <input type="checkbox" id="set-auto-probe-geo" checked />
+                <span class="switch-slider"></span>
+                <span class="switch-text">开窗自动检测出口 IP 与时区差告警</span>
+              </label>
+              <label class="switch-row" title="拦截 Antigravity / Claude Code / ChatGPT 外部登录验证链接，防止 Edge 抢跑，直接路由进隔离浏览器">
+                <input type="checkbox" id="set-url-interception" />
+                <span class="switch-slider"></span>
+                <span class="switch-text">🔗 Windows 外链智能接管 (防默认浏览器抢跑)</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="settings-section" style="margin-top: 14px;">
+            <div class="settings-section-head">
+              <span class="sec-dot dot-blue"></span>
+              <h3 class="settings-section-title">多内核引擎与一键部署（全平台统一）</h3>
+            </div>
+            <p class="settings-callout-desc" style="margin: 0 0 10px 0;">
+              所有账号类型（Google / ChatGPT / Claude / 域名邮箱 / WorkBuddy / Qcoder 等）均统一采用与 Google 相同的紫盾纯原生零扩展多内核方案，可在下方选择全局默认内核或在单个账号的「节点/环境」弹窗中单独指定。
+            </p>
+            <div class="form-grid-2">
+              <div class="form-group">
+                <label for="set-preferred-browser">首选浏览器内核</label>
+                <div class="settings-select-wrap">
+                  <select id="set-preferred-browser" class="settings-select" onchange="onPreferredBrowserChange()">
+                    <option value="auto">🛡️ 官方 Chrome 纯净物理隔离（老号推荐）</option>
+                    <option value="camoufox">🦊 Camoufox 开源 C++ 指纹内核</option>
+                    <option value="fp_chromium">🧬 Fingerprint-Chromium 开源指纹内核</option>
+                    <option value="edge">Microsoft Edge 纯净物理隔离</option>
+                    <option value="chrome">Google Chrome 原生模式（历史兼容）</option>
+                    <option value="custom">自定义可执行文件路径</option>
+                  </select>
+                </div>
+              </div>
+              <div class="form-group">
+                <label for="set-browser-lang">默认浏览器语言 (Accept-Language)</label>
+                <div class="settings-select-wrap">
+                  <select id="set-browser-lang" class="settings-select">
+                    <option value="match_region">自动匹配代理/注册地区 (推荐)</option>
+                    <option value="en-US">English (US) · en-US</option>
+                    <option value="en-GB">English (UK) · en-GB</option>
+                    <option value="ja-JP">日本語 · ja-JP</option>
+                    <option value="zh-HK">繁體中文 · zh-HK</option>
+                    <option value="zh-TW">繁體中文 · zh-TW</option>
+                    <option value="zh-CN">简体中文 · zh-CN</option>
+                    <option value="system">跟随宿主机系统语言</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div class="form-grid-2" style="margin-top: 10px;">
+              <div class="form-group">
+                <label for="set-default-start-url">Google 养号默认启动页</label>
+                <input type="text" id="set-default-start-url" class="settings-input font-mono" value="https://myaccount.google.com/" placeholder="https://myaccount.google.com/" />
+                <div class="settings-chip-row">
+                  <button type="button" class="btn btn-secondary btn-xs" onclick="setStartUrlPreset('https://myaccount.google.com/')">Google 账号中心</button>
+                  <button type="button" class="btn btn-secondary btn-xs" onclick="setStartUrlPreset('https://mail.google.com/')">Gmail 邮箱</button>
+                  <button type="button" class="btn btn-secondary btn-xs" onclick="setStartUrlPreset('https://www.google.com/')">Google 首页</button>
+                  <button type="button" class="btn btn-secondary btn-xs" onclick="setStartUrlPreset('about:blank')">空白页</button>
+                </div>
+              </div>
+              <div class="form-group" id="set-custom-browser-group">
+                <div class="kernel-field-head">
+                  <label for="set-custom-browser-path" style="margin:0;">自定义 / FP-Chromium 路径</label>
+                  <div class="kernel-field-actions">
+                    <span class="kernel-status-pill" id="lbl-fp-kernel-state">未部署</span>
+                    <button type="button" class="btn btn-secondary btn-xs" onclick="onClickOpenKernelFolder('fp_chromium')" title="打开 FP-Chromium 内核目录">📂 目录</button>
+                  </div>
+                </div>
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <input type="text" id="set-custom-browser-path" class="settings-input font-mono" placeholder="D:\ai\kernels\fp-chromium\chrome.exe（留空自动检测）" />
+                  <button type="button" class="btn btn-secondary btn-sm" onclick="onClickPickBrowserExe()">浏览</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-deploy-fp-chromium" onclick="onClickDeployFpChromium()">⚡ 部署</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="form-group" style="margin-top: 10px;">
+              <div class="kernel-field-head">
+                <label for="set-camoufox-path" style="margin:0;">🦊 Camoufox 开源指纹内核路径</label>
+                <div class="kernel-field-actions">
+                  <span class="kernel-status-pill" id="lbl-camoufox-kernel-state">未部署</span>
+                  <button type="button" class="btn btn-secondary btn-xs" onclick="onClickOpenKernelFolder('camoufox')" title="打开 Camoufox 内核目录">📂 目录</button>
+                </div>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <input type="text" id="set-camoufox-path" class="settings-input font-mono" placeholder="D:\ai\kernels\camoufox\camoufox.exe（留空自动检测）" />
+                <button type="button" class="btn btn-secondary btn-sm" onclick="onClickPickCamoufoxExe()">浏览</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-deploy-camoufox" onclick="onClickDeployCamoufox()">⚡ 一键部署 Camoufox</button>
+              </div>
+            </div>
+
+            <div class="kernel-monitor-box">
+              <div class="kernel-monitor-head">
+                <div class="kernel-monitor-title">
+                  <span>🧬 多内核部署实时状态监控</span>
+                  <span class="kernel-status-pill" id="lbl-kernel-summary">检测中...</span>
+                </div>
+                <button type="button" class="btn btn-secondary btn-xs" id="btn-refresh-kernels" onclick="onClickRefreshKernels()">🔄 重新检测内核</button>
+              </div>
+              <div class="kernel-status-grid" id="kernel-status-grid">
+                <div class="kernel-card"><div class="kernel-card-top"><span class="kernel-card-name">正在检测本地浏览器内核...</span></div></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-section" style="margin-top: 14px;">
+            <div class="settings-section-head">
+              <span class="sec-dot dot-green"></span>
+              <h3 class="settings-section-title">Google 专项工具、插件与 OAuth 授权参数</h3>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
+              <label class="switch-row" style="flex:1;min-width:260px;">
+                <input type="checkbox" id="set-qr-sms-helper" onchange="onToggleQrSmsHelper(this.checked)" />
+                <span class="switch-slider"></span>
+                <span class="switch-text">📲 Google 扫码降级短信助手 v1.7.3（默认关闭 · 过完短信建议关闭）</span>
+              </label>
+              <button type="button" class="btn btn-secondary btn-xs" onclick="onClickOpenQrSmsFolder()">📂 打开插件目录</button>
+            </div>
+            <label class="switch-row" style="margin-top:8px;">
+              <input type="checkbox" id="set-auto-check-gcp" />
+              <span class="switch-slider"></span>
+              <span class="switch-text">关闭养号浏览器后自动只读检测 GCP 与反重力 403 状态（新号 7 天内自动跳过）</span>
+            </label>
+            <div class="form-grid-2" style="margin-top: 12px;">
+              <div class="form-group">
+                <label for="set-oauth-client-id">内置回环 OAuth Client ID</label>
+                <input type="text" id="set-oauth-client-id" class="settings-input font-mono" placeholder="留空使用默认 Antigravity Client ID" />
+              </div>
+              <div class="form-group">
+                <label for="set-oauth-client-secret">OAuth Client Secret</label>
+                <input type="password" id="set-oauth-client-secret" class="settings-input font-mono" placeholder="留空使用默认 Secret" />
+              </div>
+            </div>
+            <div class="form-group" style="margin-top: 8px;">
+              <label for="set-oauth-scopes">OAuth Scopes</label>
+              <input type="text" id="set-oauth-scopes" class="settings-input font-mono" placeholder="openid email profile ..." />
+            </div>
+          </div>
+
+          <div class="settings-footer">
+            <button type="button" class="btn btn-secondary btn-close-settings" onclick="closeSettingsModal()">关闭</button>
+            <button type="button" class="btn btn-primary btn-save-settings" onclick="saveGeneralSettings()">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.5">
+                <polyline points="20 6 9 17 4 12"></polyline>
+              </svg>
+              <span>保存全部设置</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Tab 3: Backups, Portable AGBAK & Security Pane -->
+        <div class="settings-tab-pane" id="pane-backup" style="display: none;">
+          <div class="settings-section">
+            <div class="settings-section-head" style="justify-content: space-between;">
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span class="sec-dot dot-green"></span>
+                <h3 class="settings-section-title">本地加密存储与启动主密码保护</h3>
+              </div>
+              <button type="button" class="btn btn-secondary btn-xs" onclick="onClickOpenDataFolder()">📂 打开数据目录</button>
+            </div>
+            <div class="maintenance-bar-row" style="margin-bottom: 10px;">
+              <span class="maintenance-bar-desc" id="lbl-auth-mode-desc">当前加密模式：本机透明加密 (Windows DPAPI + AES-256-GCM)</span>
+            </div>
+            <div class="form-grid-2">
+              <div class="form-group" id="master-current-pwd-group" style="display:none;">
+                <label for="set-master-current-pwd">当前主密码</label>
+                <input type="password" id="set-master-current-pwd" class="settings-input" placeholder="验证当前主密码..." />
+              </div>
+              <div class="form-group">
+                <label for="set-master-new-pwd">新主密码（至少 4 位）</label>
+                <input type="password" id="set-master-new-pwd" class="settings-input" placeholder="设置/修改启动主密码..." />
+              </div>
+              <div class="form-group">
+                <label for="set-master-confirm-pwd">确认新主密码</label>
+                <input type="password" id="set-master-confirm-pwd" class="settings-input" placeholder="再次输入..." />
+              </div>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;">
+              <button type="button" class="btn btn-primary btn-sm" onclick="onClickSaveMasterPassword()">🔒 设置 / 修改主密码</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-disable-master-pwd" style="display:none;" onclick="onClickDisableMasterPassword()">🔓 关闭主密码恢复本机免密</button>
+            </div>
+          </div>
+
+          <div class="settings-section" style="margin-top: 14px;">
+            <div class="settings-section-head">
+              <span class="sec-dot dot-blue"></span>
+              <h3 class="settings-section-title">跨电脑 AES-256 便携备份 (.agbak)</h3>
+            </div>
+            <div class="form-grid-2">
+              <div class="form-group">
+                <label for="set-agbak-password">传输加密密码</label>
+                <input type="password" id="set-agbak-password" class="settings-input" placeholder="导出与导入需输入同一密码..." />
+              </div>
+              <div class="form-group">
+                <label for="set-agbak-strategy">重名邮箱处理策略</label>
+                <div class="settings-select-wrap">
+                  <select id="set-agbak-strategy" class="settings-select">
+                    <option value="overwrite">覆盖更新已有账号</option>
+                    <option value="skip">跳过已存在的邮箱</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;">
+              <button type="button" class="btn btn-primary btn-sm" onclick="onClickExportAgbak()">📤 导出加密备份 (.agbak)</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="onClickImportAgbak()">📥 导入还原 (.agbak)</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-agbak-paste" onclick="toggleAgbakPasteBox()">📋 粘贴密文导入</button>
+            </div>
+            <div id="agbak-paste-box" class="agbak-paste-box" style="display:none;">
+              <textarea id="set-agbak-raw" class="settings-input font-mono" rows="3" placeholder="粘贴 AGBAK1:... 加密备份串或导出 JSON 内容进行解密还原"></textarea>
+              <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px;">
+                <button type="button" class="btn btn-secondary btn-xs" onclick="onClickPasteAgbakClipboard()">从剪贴板粘贴</button>
+                <button type="button" class="btn btn-primary btn-xs" onclick="onClickImportAgbakText()">立即解密导入</button>
+              </div>
             </div>
           </div>
 
@@ -851,84 +1077,151 @@
               <div class="backup-empty">点击加载备份列表...</div>
             </div>
           </div>
-
-          <div class="settings-footer">
-            <button type="button" class="btn btn-secondary btn-close-settings" onclick="closeSettingsModal()">关闭</button>
-            <button type="button" class="btn btn-primary btn-save-settings" onclick="saveGeneralSettings()">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.5">
-                <polyline points="20 6 9 17 4 12"></polyline>
-              </svg>
-              <span>保存常用设置</span>
-            </button>
-          </div>
         </div>
 
-        <!-- Tab 2: Dictionaries Maintenance Pane -->
-        <div class="settings-tab-pane" id="pane-dicts" style="display: none;">
-          <div class="dict-pane-header">
-            <div>
-              <h3 class="dict-view-title" id="dict-pane-title">字典表维护</h3>
-              <p class="dict-view-sub" id="dict-pane-sub">支持添加、修改名称、排序与安全删除</p>
+        <!-- Tab 4: Unified Dictionaries & Attributes Pane -->
+        <div class="settings-tab-pane" id="pane-dicts-unified" style="display: none;">
+          <div class="settings-sub-tabs">
+            <button type="button" class="settings-sub-tab-btn active" data-subtab="dict-account_type" onclick="switchSettingsTab('dict-account_type')">🤖 账号类型</button>
+            <button type="button" class="settings-sub-tab-btn" data-subtab="dict-device_tag" onclick="switchSettingsTab('dict-device_tag')">📱 设备标记</button>
+            <button type="button" class="settings-sub-tab-btn" data-subtab="dict-health_status" onclick="switchSettingsTab('dict-health_status')">🟢 可用状态</button>
+            <button type="button" class="settings-sub-tab-btn" data-subtab="dict-antigravity_tier" onclick="switchSettingsTab('dict-antigravity_tier')">💎 Pro 选项</button>
+            <button type="button" class="settings-sub-tab-btn" data-subtab="custom-subs" onclick="switchSettingsTab('custom-subs')">⭐ 自定义订阅</button>
+            <button type="button" class="settings-sub-tab-btn" data-subtab="attrs" onclick="switchSettingsTab('attrs')">🧩 属性与平台绑定</button>
+          </div>
+
+          <div id="pane-dicts" style="display: block;">
+            <div class="dict-pane-header">
+              <div>
+                <h3 class="dict-view-title" id="dict-pane-title">字典表维护</h3>
+                <p class="dict-view-sub" id="dict-pane-sub">支持添加、修改名称、排序与安全删除</p>
+              </div>
+              <button type="button" class="btn btn-primary btn-add-dict" onclick="openAddDictModal()">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5">
+                  <line x1="12" y1="5" x2="12" y2="19"></line>
+                  <line x1="5" y1="12" x2="19" y2="12"></line>
+                </svg>
+                <span>添加字典项</span>
+              </button>
             </div>
-            <button type="button" class="btn btn-primary btn-add-dict" onclick="openAddDictModal()">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5">
-                <line x1="12" y1="5" x2="12" y2="19"></line>
-                <line x1="5" y1="12" x2="19" y2="12"></line>
-              </svg>
-              <span>添加字典项</span>
-            </button>
-          </div>
 
-          <div class="dict-table-card">
-            <table class="u-table dict-table">
-              <thead>
-                <tr>
-                  <th style="width: 24%;">标识 / 编码</th>
-                  <th style="width: 28%;">显示名称</th>
-                  <th style="width: 14%;">排序</th>
-                  <th style="width: 14%;">默认</th>
-                  <th style="width: 20%;">操作</th>
-                </tr>
-              </thead>
-              <tbody id="dict-table-body">
-                <!-- Dynamically populated rows -->
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <!-- Tab 3: Attributes & Platform Bindings Pane -->
-        <div class="settings-tab-pane" id="pane-attrs" style="display: none;">
-          <div class="dict-pane-header">
-            <div>
-              <h3 class="dict-view-title">🧩 属性定义与平台绑定</h3>
-              <p class="dict-view-sub">统一维护账号属性、字段类型及关联的账号平台（未绑定的平台在界面中自动隐藏该属性）</p>
+            <div class="dict-table-card">
+              <table class="u-table dict-table">
+                <thead>
+                  <tr>
+                    <th style="width: 24%;">标识 / 编码</th>
+                    <th style="width: 28%;">显示名称</th>
+                    <th style="width: 14%;">排序</th>
+                    <th style="width: 14%;">默认</th>
+                    <th style="width: 20%;">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="dict-table-body">
+                  <!-- Dynamically populated rows -->
+                </tbody>
+              </table>
             </div>
-            <button type="button" class="btn btn-primary btn-add-attr" onclick="openAddAttrModal()">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5">
-                <line x1="12" y1="5" x2="12" y2="19"></line>
-                <line x1="5" y1="12" x2="19" y2="12"></line>
-              </svg>
-              <span>新建属性</span>
-            </button>
           </div>
 
-          <div class="dict-table-card" id="attrs-table-card">
-            <table class="u-table dict-table">
-              <thead>
-                <tr>
-                  <th style="width: 20%;">属性名称</th>
-                  <th style="width: 18%;">标识键</th>
-                  <th style="width: 15%;">字段类型</th>
-                  <th style="width: 25%;">绑定平台</th>
-                  <th style="width: 8%;">排序</th>
-                  <th style="width: 14%;">操作</th>
-                </tr>
-              </thead>
-              <tbody id="attrs-table-body">
-                <!-- Dynamically populated rows -->
-              </tbody>
-            </table>
+          <div id="pane-custom-subs" style="display: none;">
+            <div class="settings-section">
+              <div class="settings-section-head" style="justify-content: space-between;">
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <span class="sec-dot dot-blue"></span>
+                  <h3 class="settings-section-title" id="sub-form-title">新增自定义订阅种类（与 Google 工作台实时联动）</h3>
+                </div>
+                <button type="button" class="btn btn-secondary btn-xs" id="btn-cancel-custom-sub" style="display:none;" onclick="cancelCustomSubscriptionEdit()">取消编辑</button>
+              </div>
+              <div class="form-grid-2">
+                <div class="form-group">
+                  <label for="sub-name-input">种类全名 <span class="req">*</span></label>
+                  <input type="text" id="sub-name-input" class="settings-input" placeholder="如：Pixel 9 Pro 订阅、Cursor Pro" oninput="onSubNameInput(this.value)" />
+                </div>
+                <div class="form-group">
+                  <label for="sub-short-input">简写徽章 (建议 4~8 字)</label>
+                  <input type="text" id="sub-short-input" class="settings-input" placeholder="如：Pixel 9P" oninput="updateSubPreview()" />
+                </div>
+              </div>
+              <div class="form-group" style="margin-top:10px;">
+                <label for="sub-icon-input">专属 Emoji 图标</label>
+                <div class="sub-icon-row">
+                  <div class="sub-emoji-presets" id="sub-emoji-presets">
+                    <button type="button" class="btn btn-secondary btn-xs" onclick="pickSubIcon('📱')">📱</button>
+                    <button type="button" class="btn btn-secondary btn-xs" onclick="pickSubIcon('🎓')">🎓</button>
+                    <button type="button" class="btn btn-secondary btn-xs" onclick="pickSubIcon('👑')">👑</button>
+                    <button type="button" class="btn btn-secondary btn-xs" onclick="pickSubIcon('☁️')">☁️</button>
+                    <button type="button" class="btn btn-secondary btn-xs" onclick="pickSubIcon('⚡')">⚡</button>
+                    <button type="button" class="btn btn-secondary btn-xs" onclick="pickSubIcon('💎')">💎</button>
+                    <button type="button" class="btn btn-secondary btn-xs" onclick="pickSubIcon('🚀')">🚀</button>
+                    <button type="button" class="btn btn-secondary btn-xs" onclick="pickSubIcon('🛡️')">🛡️</button>
+                    <button type="button" class="btn btn-secondary btn-xs" onclick="pickSubIcon('⭐')">⭐</button>
+                    <button type="button" class="btn btn-secondary btn-xs" onclick="pickSubIcon('🔥')">🔥</button>
+                  </div>
+                  <input type="text" id="sub-icon-input" class="settings-input" style="width:72px;text-align:center;" value="⭐" oninput="updateSubPreview()" />
+                </div>
+              </div>
+              <div class="form-group" style="margin-top:10px;">
+                <label>徽章色彩主题</label>
+                <div class="sub-color-grid" id="sub-color-grid"></div>
+              </div>
+              <div class="sub-form-footer">
+                <div class="sub-preview-wrap">
+                  <span style="font-size:11.5px;color:var(--text-muted);">实时预览：</span>
+                  <span class="sub-pill-badge" id="sub-live-preview" data-color="purple">⭐ 订阅名称</span>
+                </div>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-save-custom-sub" onclick="saveCustomSubscriptionForm()">保存为新订阅种类</button>
+              </div>
+            </div>
+
+            <div class="settings-section" style="margin-top:12px;">
+              <div class="settings-section-head">
+                <span class="sec-dot dot-green"></span>
+                <h3 class="settings-section-title" id="custom-subs-count-title">我的自定义订阅种类 (0)</h3>
+              </div>
+              <div class="sub-preset-grid" id="custom-subs-list"></div>
+            </div>
+
+            <div class="settings-section" style="margin-top:12px;">
+              <div class="settings-section-head">
+                <span class="sec-dot dot-blue"></span>
+                <h3 class="settings-section-title">官方内置常用订阅套餐</h3>
+              </div>
+              <div class="sub-preset-grid" id="builtin-subs-list"></div>
+            </div>
+          </div>
+
+          <div id="pane-attrs" style="display: none;">
+            <div class="dict-pane-header">
+              <div>
+                <h3 class="dict-view-title">🧩 属性定义与平台绑定</h3>
+                <p class="dict-view-sub">统一维护账号属性、字段类型及关联的账号平台（未绑定的平台在界面中自动隐藏该属性）</p>
+              </div>
+              <button type="button" class="btn btn-primary btn-add-attr" onclick="openAddAttrModal()">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5">
+                  <line x1="12" y1="5" x2="12" y2="19"></line>
+                  <line x1="5" y1="12" x2="19" y2="12"></line>
+                </svg>
+                <span>新建属性</span>
+              </button>
+            </div>
+
+            <div class="dict-table-card" id="attrs-table-card">
+              <table class="u-table dict-table">
+                <thead>
+                  <tr>
+                    <th style="width: 20%;">属性名称</th>
+                    <th style="width: 18%;">标识键</th>
+                    <th style="width: 15%;">字段类型</th>
+                    <th style="width: 25%;">绑定平台</th>
+                    <th style="width: 8%;">排序</th>
+                    <th style="width: 14%;">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="attrs-table-body">
+                  <!-- Dynamically populated rows -->
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       </div>

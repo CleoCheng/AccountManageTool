@@ -184,16 +184,25 @@ class BrowserWindows:
     def process_id(self, hwnd: int) -> int:
         return self._process_id(hwnd)
 
-    def windows_for_profile(self, profile_dir: Path) -> list[int]:
+    def windows_for_profile(self, profile_dir: Path, pid: int = 0) -> list[int]:
         # Chromium uses an exact profile path as the title of its message-only
-        # singleton window, even when a second launch hands off to that process.
+        # singleton window; Camoufox/Firefox registers a top-level RemoteWindow
+        # class named ``Mozilla_camoufox_<abs_profile_dir>_RemoteWindow`` owned
+        # by the real main browser process (surviving launcher-process exit).
+        abs_profile = os.path.abspath(profile_dir)
         singleton = self._user32.FindWindowExW(
-            HWND_MESSAGE, None, "Chrome_MessageWindow", os.path.abspath(profile_dir)
+            HWND_MESSAGE, None, "Chrome_MessageWindow", abs_profile
         )
         if not singleton:
-            return []
-        pid = self._process_id(singleton)
-        if not pid:
+            singleton = self._user32.FindWindowExW(
+                None, None, f"Mozilla_camoufox_{abs_profile}_RemoteWindow", None
+            )
+        if not singleton:
+            singleton = self._user32.FindWindowExW(
+                None, None, f"Mozilla_firefox_{abs_profile}_RemoteWindow", None
+            )
+        resolved_pid = self._process_id(singleton) if singleton else int(pid or 0)
+        if not resolved_pid:
             return []
 
         windows: list[int] = []
@@ -202,11 +211,14 @@ class BrowserWindows:
         @self._enum_callback
         def collect(hwnd, _):
             if (
-                self._process_id(hwnd) == pid
+                self._process_id(hwnd) == resolved_pid
                 and self._user32.IsWindowVisible(hwnd)
                 and not self._user32.GetWindow(hwnd, GW_OWNER)
                 and self._user32.GetClassNameW(hwnd, class_name, len(class_name))
-                and class_name.value.startswith("Chrome_WidgetWin_")
+                and (
+                    class_name.value.startswith("Chrome_WidgetWin_")
+                    or class_name.value == "MozillaWindowClass"
+                )
             ):
                 windows.append(hwnd)
             return True
@@ -219,7 +231,10 @@ class BrowserWindows:
             return False
         class_name = ctypes.create_unicode_buffer(64)
         length = self._user32.GetClassNameW(hwnd, class_name, len(class_name))
-        return length > 0 and class_name.value.startswith("Chrome_WidgetWin_")
+        return length > 0 and (
+            class_name.value.startswith("Chrome_WidgetWin_")
+            or class_name.value == "MozillaWindowClass"
+        )
 
     def is_child_or_self(self, parent_hwnd: int, target_hwnd: int) -> bool:
         if not parent_hwnd or not target_hwnd:

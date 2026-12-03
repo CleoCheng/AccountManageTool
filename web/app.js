@@ -42,6 +42,10 @@ const state = {
   currentDictTab: "account_type",
   editingDictId: null,
   sortMode: "default",
+  googleSettingsDto: null,
+  kernelStatus: null,
+  editingCustomSubKey: null,
+  selectedSubColor: "purple",
 };
 
 window.__kvOnAccountUpdated = () => {
@@ -207,12 +211,120 @@ function renderStats(healthCounts) {
   syncGoogleTopActions();
 }
 
+async function invokeGoogleRpc(action, params = {}) {
+  const res = await callApi("google_rpc", action, params);
+  if (!res || res.ok === false) {
+    throw new Error((res && res.error) || `RPC ${action} failed`);
+  }
+  return res.result;
+}
+
+function __kvRefreshGoogleIframe() {
+  const frame = document.getElementById("google-workbench-frame");
+  if (!frame || !frame.contentWindow) return;
+  try {
+    if (typeof frame.contentWindow.__kvReloadGoogleWorkbench === "function") {
+      frame.contentWindow.__kvReloadGoogleWorkbench();
+    }
+  } catch (e) {
+    console.warn("Refresh Google workbench skipped:", e);
+  }
+}
+
+window.__kvDispatchGoogleEvent = function (payload) {
+  const frame = document.getElementById("google-workbench-frame");
+  if (!frame || !frame.contentWindow || !payload) return;
+  try {
+    const fn = frame.contentWindow.__kvOnGoogleBackendEvent;
+    if (typeof fn === "function") {
+      fn(payload.eventName, payload.data);
+    }
+  } catch (e) {
+    console.warn("Forward Google event failed:", e);
+  }
+};
+
+window.__kvSelectPlatformFromChild = function (platformKey) {
+  const map = {
+    all: "All",
+    google: "Google",
+    chatgpt: "ChatGPT",
+    claude: "Claude",
+    other: "All",
+  };
+  const next = map[String(platformKey || "").toLowerCase()] || "All";
+  setFilterType(next);
+};
+
+let __kvDataRefreshTimer = null;
+window.__kvOnGoogleDataChanged = function () {
+  if (__kvDataRefreshTimer) clearTimeout(__kvDataRefreshTimer);
+  __kvDataRefreshTimer = setTimeout(() => {
+    __kvDataRefreshTimer = null;
+    loadDashboard();
+  }, 220);
+};
+
+window.__kvOnGoogleSettingsSynced = async function (syncedDto) {
+  if (syncedDto && typeof syncedDto === "object") {
+    state.googleSettingsDto = syncedDto;
+    const modal = document.getElementById("settings-modal");
+    if (modal && modal.style.display !== "none") {
+      _applySettingsDtoToModal(syncedDto);
+      if (state.currentDictTab === "custom-subs") {
+        renderCustomSubscriptionsPane();
+      }
+    }
+  }
+  try {
+    state.settings = await callApi("get_settings");
+  } catch (e) {
+    // ignore
+  }
+  if (__kvDataRefreshTimer) clearTimeout(__kvDataRefreshTimer);
+  __kvDataRefreshTimer = setTimeout(() => {
+    __kvDataRefreshTimer = null;
+    loadDashboard();
+  }, 150);
+};
+
+function syncGoogleWorkbenchHost() {
+  const isGoogle = state.filterType === "Google";
+  const shell = document.querySelector(".app-shell");
+  const kvToolbar = document.getElementById("kv-toolbar");
+  const wbToolbar = document.getElementById("workbuddy-toolbar");
+  const loginTools = document.getElementById("login-tools");
+  const host = document.getElementById("google-workbench-host");
+  const frame = document.getElementById("google-workbench-frame");
+  const container = document.getElementById("accounts-container");
+  const emptyState = document.getElementById("empty-state");
+
+  if (shell) shell.classList.toggle("google-workbench-mode", isGoogle);
+  if (kvToolbar) kvToolbar.style.display = isGoogle ? "none" : "";
+  if (host) host.style.display = isGoogle ? "flex" : "none";
+
+  if (isGoogle) {
+    if (wbToolbar) wbToolbar.style.display = "none";
+    if (loginTools) loginTools.hidden = true;
+    if (container) container.style.display = "none";
+    if (emptyState) emptyState.style.display = "none";
+    if (frame && !frame.dataset.loaded) {
+      frame.dataset.loaded = "1";
+      frame.src = "google/index.html?embed=keyvault";
+    }
+  } else {
+    if (container) container.style.display = "";
+  }
+}
+
 function syncGoogleTopActions() {
   const isGoogle = state.filterType === "Google";
   const btnRt = document.getElementById("btn-rt-oauth");
   const btnAppeal = document.getElementById("btn-appeal");
-  if (btnRt) btnRt.hidden = !isGoogle;
-  if (btnAppeal) btnAppeal.hidden = !isGoogle;
+  // When Google workbench is embedded, it natively provides RT/OAuth & Appeal controls in its header.
+  if (btnRt) btnRt.hidden = true;
+  if (btnAppeal) btnAppeal.hidden = true;
+  syncGoogleWorkbenchHost();
 }
 
 function syncPlatformDotColor() {
@@ -781,23 +893,43 @@ function getUnifiedMetaSummary(item) {
   return parts.length ? parts.join(" | ") : "标准账号";
 }
 
+function formatKernelEngineLabel(engineKey) {
+  const key = String(engineKey || "").trim().toLowerCase();
+  if (key === "camoufox") return "Camoufox";
+  if (key === "fp_chromium") return "FP-Chromium";
+  if (key === "edge") return "Edge";
+  if (key === "chrome" || key === "auto") return "Chrome";
+  if (key === "custom") return "自定义内核";
+  return engineKey ? String(engineKey) : "Chrome";
+}
+
 function getFpSummary(item) {
   const fp = item.fp_config || {};
+  const hwFp = item.fingerprint || {};
   const code = fp.profile_code || `FP-${String(item.id).padStart(3, "0")}`;
   const proxyNode = fp.proxy_node || "";
   const locked = !!fp.node_locked;
   const proxyPort = fp.proxy ? fp.proxy.replace("http://127.0.0.1:", ":") : "";
+  const kernelMode = String(hwFp.kernelMode || "default").trim().toLowerCase() || "default";
+  const effectiveKernel = kernelMode === "default"
+    ? formatKernelEngineLabel(state.settings?.preferred_browser || "auto") + " (全局)"
+    : formatKernelEngineLabel(kernelMode);
 
   const isClaude = item.account_type === "Claude";
-  const tz = fp.timezone || (isClaude ? "America/Los_Angeles" : "系统默认");
-  const locale = fp.locale || (isClaude ? "en-US, en" : "系统默认");
-  const tooltip = `浏览器档案 [${code}]\n绑定节点: ${proxyNode || "未绑定"} (${locked ? "已锁定" : "未锁定"})\n端口: ${fp.proxy || "默认"}\n时区/语言: ${tz} · ${locale}\n档案目录: data/browsers/acc_${item.id}`;
+  const tz = fp.timezone || hwFp.timezone || (isClaude ? "America/Los_Angeles" : "系统默认");
+  const locale = fp.locale || hwFp.locale || (isClaude ? "en-US, en" : "系统默认");
+  const profileFolder = kernelMode === "camoufox" || (kernelMode === "default" && state.settings?.preferred_browser === "camoufox")
+    ? `data/browsers/acc_${item.id}_camoufox`
+    : `data/browsers/acc_${item.id}`;
+  const hwLine = hwFp.seed ? `\n硬件指纹: #${hwFp.seed} · ${hwFp.gpuShortLabel || hwFp.os || "Win"}` : "";
+  const tooltip = `浏览器档案 [${code}]\n浏览器内核: ${effectiveKernel}${hwLine}\n绑定节点: ${proxyNode || "未绑定"} (${locked ? "已锁定" : "未锁定"})\n端口: ${fp.proxy || "默认"}\n时区/语言: ${tz} · ${locale}\n档案目录: ${profileFolder}`;
 
   return {
     code,
     proxyNode,
     locked,
     proxyPort,
+    kernelMode,
     shortDesc: proxyNode || (fp.proxy ? "使用固定代理" : "未绑定代理"),
     tooltip,
   };
@@ -826,8 +958,12 @@ function setSortMode(mode) {
 }
 
 function renderAccounts() {
+  syncGoogleWorkbenchHost();
   const container = document.getElementById("accounts-container");
   const emptyState = document.getElementById("empty-state");
+  if (state.filterType === "Google") {
+    return;
+  }
 
   const accountsToDisplay = getSortedAccounts(state.accounts);
 
@@ -1564,8 +1700,8 @@ async function onClickLaunchBrowser(accountId, btnEl = null) {
     await executeLaunchBrowser(accountId, btnEl);
     return;
   }
-  // If account hasn't locked/bound a node yet, open the Node Selector & Lock modal first!
-  if (!fp.proxy_node && !fp.node_locked) {
+  // If account hasn't configured a custom proxy or locked/bound a node yet, open the Node Selector & Lock modal first!
+  if (!fp.proxy && !fp.proxy_node && !fp.node_locked) {
     await openNodeModal(accountId);
     return;
   }
@@ -1574,7 +1710,9 @@ async function onClickLaunchBrowser(accountId, btnEl = null) {
 
 async function executeLaunchBrowser(accountId, btnEl = null, targetUrl = "") {
   const origHtml = btnEl ? btnEl.innerHTML : "";
-  const item = state.accounts.find((a) => a.id === accountId);
+  const item =
+    state.accounts.find((a) => a.id === accountId) ||
+    getModalAccountsFallback().find((a) => a.id === accountId);
   if (isSoldAccount(item)) {
     showToast("该账号已售出，已禁止启动浏览器以避免误触风控");
     return;
@@ -1616,16 +1754,19 @@ async function executeLaunchBrowser(accountId, btnEl = null, targetUrl = "") {
 
 function showBrowserLaunchResult(accountId, result, account = state.accounts.find((item) => item.id === accountId)) {
   if (account && account.account_type !== "域名邮箱") openLoginTools(accountId);
+  const kernelTag = result?.kernel_engine || result?.engine
+    ? ` [${formatKernelEngineLabel(result.kernel_engine || result.engine)}]`
+    : "";
   if (result.profile_cleanup_pending) {
     showToast("请关闭该账号的浏览器窗口后重新启动，以处理旧扩展。");
   } else if (result.active_proxy_node) {
     const slotHost = (result.runtime_proxy || "").replace(/^https?:\/\//i, "");
     showToast(
-      `已请求打开浏览器 · 出口: ${result.active_proxy_node}${slotHost ? " (" + slotHost + ")" : ""}`,
+      `已请求打开浏览器${kernelTag} · 出口: ${result.active_proxy_node}${slotHost ? " (" + slotHost + ")" : ""}`,
       3600
     );
   } else {
-    showToast("已请求打开浏览器。");
+    showToast(`已请求打开浏览器${kernelTag}。`);
   }
 }
 
@@ -1711,7 +1852,13 @@ async function copyLoginToolValue(button, field) {
 }
 
 async function openNodeModal(accountId) {
-  const item = state.accounts.find((a) => a.id === accountId);
+  let item =
+    state.accounts.find((a) => a.id === accountId) ||
+    getModalAccountsFallback().find((a) => a.id === accountId);
+  if (!item) {
+    await loadAllAccountsForModal();
+    item = getModalAccountsFallback().find((a) => a.id === accountId);
+  }
   if (!item) return;
   state.nodeModalAccountId = accountId;
   state.selectedNodeSource = "全部";
@@ -1731,6 +1878,23 @@ async function openNodeModal(accountId) {
   const claudeHintEl = document.getElementById("node-claude-hint");
   if (claudeHintEl) {
     claudeHintEl.style.display = item.account_type === "Claude" ? "flex" : "none";
+  }
+  // Google manual proxy opt-in banner (default OFF)
+  const googleHintEl = document.getElementById("node-google-hint");
+  const googleProxyChk = document.getElementById("node-google-proxy-enabled");
+  if (googleHintEl) {
+    googleHintEl.style.display = item.account_type === "Google" ? "flex" : "none";
+  }
+  if (googleProxyChk) {
+    googleProxyChk.checked = Boolean(fp.google_proxy_enabled);
+  }
+  const kernelSel = document.getElementById("node-kernel-mode");
+  if (kernelSel) {
+    const curMode = String((item.fingerprint && item.fingerprint.kernelMode) || "default").trim().toLowerCase();
+    kernelSel.value = ["default", "chrome", "camoufox", "fp_chromium", "edge"].includes(curMode)
+      ? curMode
+      : "default";
+    syncCustomSelect(kernelSel);
   }
 
   // Loading state
@@ -2105,7 +2269,10 @@ async function unlockCurrentAccountNode() {
     if (res && res.ok) {
       showToast("🔓 已解锁该账号节点，现在可以重新选择新节点并锁定");
       await loadDashboard();
-      const updatedItem = state.accounts.find((a) => a.id === state.nodeModalAccountId);
+      __kvRefreshGoogleIframe();
+      const updatedItem =
+        state.accounts.find((a) => a.id === state.nodeModalAccountId) ||
+        getModalAccountsFallback().find((a) => a.id === state.nodeModalAccountId);
       if (updatedItem) {
         renderNodeModalLockState(updatedItem);
         renderNodeGrid(false);
@@ -2119,7 +2286,9 @@ async function unlockCurrentAccountNode() {
 async function saveAndLockNode(andLaunch = false) {
   const accId = state.nodeModalAccountId;
   if (!accId) return;
-  const item = state.accounts.find((a) => a.id === accId);
+  const item =
+    state.accounts.find((a) => a.id === accId) ||
+    getModalAccountsFallback().find((a) => a.id === accId);
   if (!item) return;
   if (andLaunch && isSoldAccount(item)) {
     showToast("该账号已售出，已禁止启动浏览器以避免误触风控");
@@ -2132,11 +2301,28 @@ async function saveAndLockNode(andLaunch = false) {
     btn.disabled = true;
   }
 
+  const isGoogle = item.account_type === "Google";
+  const gProxyChecked = isGoogle ? !!document.getElementById("node-google-proxy-enabled")?.checked : true;
+
   // If already locked and user clicked "Launch with locked node"
   if (item.fp_config && item.fp_config.node_locked) {
-    closeNodeModal();
-    if (andLaunch) {
-      await executeLaunchBrowser(accId);
+    try {
+      if (isGoogle) {
+        await invokeGoogleRpc("setAccountGoogleProxy", {
+          accountId: accId,
+          enabled: gProxyChecked,
+        });
+        __kvRefreshGoogleIframe();
+      }
+      closeNodeModal();
+      if (andLaunch) {
+        await executeLaunchBrowser(accId);
+      }
+    } finally {
+      if (btn) {
+        btn.classList.remove("loading");
+        btn.disabled = false;
+      }
     }
     return;
   }
@@ -2159,9 +2345,17 @@ async function saveAndLockNode(andLaunch = false) {
       true
     );
     if (res && res.ok) {
-      showToast(`🔒 已为该账号锁定代理环境: ${state.selectedNodeName || state.selectedProxyUrl || "直连"}`);
+      if (isGoogle) {
+        await invokeGoogleRpc("setAccountGoogleProxy", {
+          accountId: accId,
+          enabled: gProxyChecked,
+        });
+      }
+      const modeHint = isGoogle && !gProxyChecked ? "（代理开关未开启，当前仍直连）" : "";
+      showToast(`🔒 已为该账号锁定节点: ${state.selectedNodeName || state.selectedProxyUrl || "直连"}${modeHint}`);
       closeNodeModal();
       await loadDashboard();
+      __kvRefreshGoogleIframe();
       if (andLaunch) {
         await executeLaunchBrowser(accId);
       }
@@ -2180,6 +2374,57 @@ async function saveAndLockNode(andLaunch = false) {
 
 function closeNodeModal() {
   document.getElementById("node-modal").style.display = "none";
+}
+
+async function onNodeKernelModeChange(kernelMode) {
+  const accId = state.nodeModalAccountId;
+  if (!accId) return;
+  try {
+    const res = await callApi("set_account_kernel_mode", accId, kernelMode || "default");
+    if (res && res.ok && res.account) {
+      const idx = state.accounts.findIndex((a) => a.id === accId);
+      if (idx >= 0) state.accounts[idx] = res.account;
+      renderAccounts();
+      __kvRefreshGoogleIframe();
+      const label = kernelMode === "default" ? "跟随全局设置" : formatKernelEngineLabel(kernelMode);
+      showToast(`✓ 已切换该账号浏览器内核：${label}`);
+    } else {
+      showToast(res?.error || "切换内核失败");
+    }
+  } catch (err) {
+    showToast("切换内核异常: " + err.message);
+  }
+}
+
+async function onClickNodeOpenProfileFolder() {
+  const accId = state.nodeModalAccountId;
+  if (!accId) return;
+  try {
+    const res = await invokeGoogleRpc("openProfileFolder", { accountId: accId });
+    if (res?.path) {
+      showToast(`📂 已打开档案目录: ${res.path}`);
+    }
+  } catch (err) {
+    showToast("打开档案目录失败: " + err.message);
+  }
+}
+
+async function onClickNodeClearProfileCache() {
+  const accId = state.nodeModalAccountId;
+  if (!accId) return;
+  if (
+    typeof window.confirm === "function" &&
+    !window.confirm("确定要清空该账号的浏览器独立缓存目录吗？（将清除该账号已登录会话与本地缓存，请先关闭对应浏览器窗口）")
+  ) {
+    return;
+  }
+  try {
+    await invokeGoogleRpc("clearProfileCache", { accountId: accId });
+    showToast("🧹 已清理该账号浏览器缓存目录");
+    __kvRefreshGoogleIframe();
+  } catch (err) {
+    showToast("清理缓存失败: " + err.message);
+  }
 }
 
 async function toggleCardTwofaModified(accountId, nextVal) {
@@ -3163,7 +3408,203 @@ function showToast(msg) {
 // ============================================================
 // SYSTEM SETTINGS & DICTIONARY MAINTENANCE CONTROLLERS
 // ============================================================
-function openSettingsModal() {
+const KV_SUB_COLOR_PALETTE = {
+  purple: { label: "梦幻紫", badgeClass: "bg-purple-500/15 text-purple-300 border-purple-500/35 hover:border-purple-400", dotClass: "bg-purple-400", dotHex: "#c084fc" },
+  blue: { label: "科技蓝", badgeClass: "bg-blue-500/15 text-blue-300 border-blue-500/35 hover:border-blue-400", dotClass: "bg-blue-400", dotHex: "#60a5fa" },
+  indigo: { label: "经典靛青", badgeClass: "bg-indigo-500/15 text-indigo-300 border-indigo-500/35 hover:border-indigo-400", dotClass: "bg-indigo-400", dotHex: "#818cf8" },
+  cyan: { label: "极光青", badgeClass: "bg-cyan-500/15 text-cyan-300 border-cyan-500/35 hover:border-cyan-400", dotClass: "bg-cyan-400", dotHex: "#22d3ee" },
+  emerald: { label: "翡翠绿", badgeClass: "bg-emerald-500/15 text-emerald-300 border-emerald-500/35 hover:border-emerald-400", dotClass: "bg-emerald-400", dotHex: "#34d399" },
+  amber: { label: "尊贵金", badgeClass: "bg-amber-500/15 text-amber-300 border-amber-500/35 hover:border-amber-400", dotClass: "bg-amber-400", dotHex: "#fbbf24" },
+  rose: { label: "玫瑰红", badgeClass: "bg-rose-500/15 text-rose-300 border-rose-500/35 hover:border-rose-400", dotClass: "bg-rose-400", dotHex: "#fb7185" },
+  sky: { label: "天空蓝", badgeClass: "bg-sky-500/15 text-sky-300 border-sky-500/35 hover:border-sky-400", dotClass: "bg-sky-400", dotHex: "#38bdf8" },
+  fuchsia: { label: "霓虹洋红", badgeClass: "bg-fuchsia-500/15 text-fuchsia-300 border-fuchsia-500/35 hover:border-fuchsia-400", dotClass: "bg-fuchsia-400", dotHex: "#e879f9" },
+  teal: { label: "松石青", badgeClass: "bg-teal-500/15 text-teal-300 border-teal-500/35 hover:border-teal-400", dotClass: "bg-teal-400", dotHex: "#2dd4bf" },
+};
+
+const KV_BUILTIN_SUB_PRESETS = [
+  { key: "pixel_6m", label: "6个月 Pixel 订阅", shortLabel: "Pixel 6月", icon: "📱", color: "blue" },
+  { key: "pixel_12m", label: "12个月 Pixel 订阅", shortLabel: "Pixel 12月", icon: "📱", color: "indigo" },
+  { key: "pixel_24m", label: "24个月 Pixel 订阅", shortLabel: "Pixel 24月", icon: "📱", color: "purple" },
+  { key: "jio_18m", label: "18个月 Jio 订阅", shortLabel: "Jio 18月", icon: "🇮🇳", color: "cyan" },
+  { key: "student_12m", label: "学生免费12个月订阅", shortLabel: "学生 12月", icon: "🎓", color: "emerald" },
+  { key: "ultra", label: "Ultra 订阅", shortLabel: "Ultra", icon: "👑", color: "amber" },
+  { key: "google_one", label: "Google One 订阅", shortLabel: "Google One", icon: "☁️", color: "sky" },
+];
+
+function _resolveKernelStatusMap(dto) {
+  const raw = dto?.kernelStatus || {};
+  const mk = (key, fallbackPath, invalid = false) => {
+    const s = raw[key] || {};
+    const path = String(s.path || fallbackPath || "");
+    const installed = typeof s.installed === "boolean" ? s.installed : Boolean(path);
+    return {
+      installed,
+      path: installed ? path : "",
+      majorVersion: Number(s.majorVersion || 0),
+      configuredInvalid: Boolean(s.configuredInvalid ?? invalid),
+    };
+  };
+  return {
+    chrome: mk("chrome", dto?.detectedChromePath, false),
+    edge: mk("edge", dto?.detectedEdgePath, false),
+    fp_chromium: mk("fp_chromium", dto?.detectedFpChromiumPath, false),
+    camoufox: mk("camoufox", dto?.detectedCamoufoxPath, false),
+  };
+}
+
+function _renderKernelStatusPanel(dto) {
+  const ks = _resolveKernelStatusMap(dto);
+  state.kernelStatus = ks;
+  const readyCount = ["chrome", "edge", "fp_chromium", "camoufox"].filter((k) => ks[k].installed).length;
+
+  const summaryEl = document.getElementById("lbl-kernel-summary");
+  if (summaryEl) {
+    summaryEl.textContent = `共 ${readyCount}/4 可用`;
+    summaryEl.className = `kernel-status-pill ${readyCount > 0 ? "is-active" : ""}`;
+  }
+
+  const updateKernelPillAndBtn = (statusObj, pillId, btnId, deployLabel, installedLabel) => {
+    const pill = document.getElementById(pillId);
+    if (pill) {
+      if (statusObj.installed) {
+        pill.textContent = statusObj.majorVersion ? `✓ 已部署 v${statusObj.majorVersion}` : "✓ 已部署";
+        pill.className = "kernel-status-pill is-active";
+      } else if (statusObj.configuredInvalid) {
+        pill.textContent = "⚠️ 路径无效";
+        pill.className = "kernel-status-pill is-warn";
+      } else {
+        pill.textContent = "未部署";
+        pill.className = "kernel-status-pill";
+      }
+    }
+    const btn = document.getElementById(btnId);
+    if (btn) {
+      btn.textContent = statusObj.installed ? installedLabel : deployLabel;
+      btn.classList.toggle("is-installed", !!statusObj.installed);
+      btn.title = statusObj.installed
+        ? `当前已检测到可执行文件：${statusObj.path}\n点击可确认重新下载覆盖`
+        : "点击自动从 GitHub 下载并部署内核";
+    }
+  };
+
+  updateKernelPillAndBtn(ks.fp_chromium, "lbl-fp-kernel-state", "btn-deploy-fp-chromium", "⚡ 部署", "✓ 已部署 · 重装");
+  updateKernelPillAndBtn(ks.camoufox, "lbl-camoufox-kernel-state", "btn-deploy-camoufox", "⚡ 一键部署 Camoufox", "✓ 已部署 · 重装");
+
+  const gridEl = document.getElementById("kernel-status-grid");
+  if (gridEl) {
+    const cards = [
+      { label: "🛡️ 官方 Chrome", info: ks.chrome },
+      { label: "🌊 Microsoft Edge", info: ks.edge },
+      { label: "🧬 FP-Chromium", info: ks.fp_chromium },
+      { label: "🦊 Camoufox", info: ks.camoufox },
+    ];
+    gridEl.innerHTML = cards
+      .map(({ label, info }) => {
+        const badgeText = info.installed
+          ? info.majorVersion
+            ? `✓ 已部署 v${info.majorVersion}`
+            : "✓ 已部署"
+          : info.configuredInvalid
+          ? "⚠️ 路径无效"
+          : "未部署";
+        const badgeCls = info.installed ? "is-active" : info.configuredInvalid ? "is-warn" : "";
+        const pathText = info.path || (info.configuredInvalid ? "所填路径不存在" : "未检测到可用文件");
+        return `
+          <div class="kernel-card" title="${escapeHtml(pathText)}">
+            <div class="kernel-card-top">
+              <span class="kernel-card-name">${escapeHtml(label)}</span>
+              <span class="kernel-status-pill ${badgeCls}">${escapeHtml(badgeText)}</span>
+            </div>
+            <div class="kernel-card-path">${escapeHtml(pathText)}</div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+}
+
+function _applySettingsDtoToModal(dto) {
+  if (!dto) return;
+  state.googleSettingsDto = dto;
+  const tplEl = document.getElementById("set-default-export-template");
+  if (tplEl && dto.defaultExportTemplate) tplEl.value = dto.defaultExportTemplate;
+  const smartEl = document.getElementById("set-smart-totp-copy");
+  if (smartEl) smartEl.checked = dto.smartTotpCopy !== false;
+  const maskSensEl = document.getElementById("set-mask-sensitive");
+  if (maskSensEl) maskSensEl.checked = dto.maskSensitiveFields !== false;
+  const maskMailEl = document.getElementById("set-mask-email");
+  if (maskMailEl) maskMailEl.checked = !!dto.maskEmailAccount;
+  const offsetInput = document.getElementById("set-totp-offset-seconds");
+  if (offsetInput && dto.totpOffsetSeconds !== undefined) {
+    offsetInput.value = String(dto.totpOffsetSeconds);
+  }
+  const offsetEl = document.getElementById("lbl-totp-offset");
+  if (offsetEl && dto.totpOffsetSeconds !== undefined) {
+    const off = Number(dto.totpOffsetSeconds || 0);
+    offsetEl.textContent = `${off > 0 ? "+" : ""}${off} 秒`;
+  }
+
+  const prefSel = document.getElementById("set-preferred-browser");
+  if (prefSel && dto.preferredBrowser) prefSel.value = dto.preferredBrowser;
+  const customEl = document.getElementById("set-custom-browser-path");
+  if (customEl && dto.customBrowserPath !== undefined) customEl.value = dto.customBrowserPath || "";
+  const camoEl = document.getElementById("set-camoufox-path");
+  if (camoEl) camoEl.value = dto.camoufoxPath || dto.detectedCamoufoxPath || "";
+
+  const langSel = document.getElementById("set-browser-lang");
+  if (langSel && dto.defaultBrowserLang) langSel.value = dto.defaultBrowserLang;
+  const startUrlEl = document.getElementById("set-default-start-url");
+  if (startUrlEl && dto.defaultStartUrl) startUrlEl.value = dto.defaultStartUrl;
+
+  const gProxyChk = document.getElementById("set-google-proxy-enabled");
+  if (gProxyChk) gProxyChk.checked = !!dto.googleProxyEnabled;
+  syncGoogleProxyStatusPill();
+
+  const geoChk = document.getElementById("set-auto-probe-geo");
+  if (geoChk && dto.autoProbeGeoOnLaunch !== undefined) geoChk.checked = dto.autoProbeGeoOnLaunch !== false;
+  const urlChk = document.getElementById("set-url-interception");
+  if (urlChk && dto.urlInterceptionEnabled !== undefined) urlChk.checked = !!dto.urlInterceptionEnabled;
+  const qrChk = document.getElementById("set-qr-sms-helper");
+  if (qrChk) qrChk.checked = !!dto.enableGoogleQrSmsHelper;
+  const autoGcpChk = document.getElementById("set-auto-check-gcp");
+  if (autoGcpChk) autoGcpChk.checked = !!dto.autoCheckGcpOnWarmup;
+
+  const cidEl = document.getElementById("set-oauth-client-id");
+  if (cidEl) cidEl.value = dto.oauthClientId || "";
+  const csecEl = document.getElementById("set-oauth-client-secret");
+  if (csecEl) csecEl.value = dto.oauthClientSecret || "";
+  const scopesEl = document.getElementById("set-oauth-scopes");
+  if (scopesEl) scopesEl.value = dto.oauthScopes || "openid email profile";
+
+  _renderKernelStatusPanel(dto);
+
+  const isPwd = dto.authMode === "password";
+  const authDesc = document.getElementById("lbl-auth-mode-desc");
+  if (authDesc) {
+    authDesc.textContent = isPwd
+      ? "当前加密模式：启动主密码保护 (PBKDF2 + AES-256-GCM)"
+      : "当前加密模式：本机免密透明加密 (Windows DPAPI + AES-256-GCM)";
+  }
+  const curPwdGroup = document.getElementById("master-current-pwd-group");
+  if (curPwdGroup) curPwdGroup.style.display = isPwd ? "block" : "none";
+  const btnDisablePwd = document.getElementById("btn-disable-master-pwd");
+  if (btnDisablePwd) btnDisablePwd.style.display = isPwd ? "inline-flex" : "none";
+
+  syncCustomSelect(prefSel);
+  syncCustomSelect(langSel);
+  onPreferredBrowserChange();
+}
+
+function syncGoogleProxyStatusPill() {
+  const gProxyChk = document.getElementById("set-google-proxy-enabled");
+  const pill = document.getElementById("lbl-google-proxy-state");
+  if (!pill || !gProxyChk) return;
+  const on = !!gProxyChk.checked;
+  pill.textContent = on ? "已全局开启" : "默认直连";
+  pill.className = `kernel-status-pill ${on ? "is-active" : ""}`;
+}
+
+async function openSettingsModal() {
   const modal = document.getElementById("settings-modal");
   if (!modal) return;
   modal.style.display = "flex";
@@ -3184,7 +3625,7 @@ function openSettingsModal() {
       .join("");
   }
 
-  // Load saved general settings into fields
+  // Load saved local settings immediately
   if (state.settings) {
     const defView = document.getElementById("set-default-view");
     if (defView && state.settings.view_mode) defView.value = state.settings.view_mode;
@@ -3197,16 +3638,29 @@ function openSettingsModal() {
     if (prefSel) prefSel.value = state.settings.preferred_browser || "auto";
     const customPathEl = document.getElementById("set-custom-browser-path");
     if (customPathEl) customPathEl.value = state.settings.custom_browser_path || "";
+    const camoPathEl = document.getElementById("set-camoufox-path");
+    if (camoPathEl) camoPathEl.value = state.settings.camoufox_path || "";
     const langSel = document.getElementById("set-browser-lang");
     if (langSel) langSel.value = state.settings.default_browser_lang || "match_region";
-    const startUrlSel = document.getElementById("set-default-start-url");
-    if (startUrlSel) startUrlSel.value = state.settings.default_start_url || "https://myaccount.google.com/";
+    const startUrlEl = document.getElementById("set-default-start-url");
+    if (startUrlEl) startUrlEl.value = state.settings.default_start_url || "https://myaccount.google.com/";
     const geoChk = document.getElementById("set-auto-probe-geo");
     if (geoChk) geoChk.checked = state.settings.auto_probe_geo_on_launch !== false;
+    const gProxyChk = document.getElementById("set-google-proxy-enabled");
+    if (gProxyChk) {
+      gProxyChk.checked = !!state.settings.google_proxy_enabled;
+      if (!gProxyChk._kvBound) {
+        gProxyChk._kvBound = true;
+        gProxyChk.addEventListener("change", syncGoogleProxyStatusPill);
+      }
+    }
+    syncGoogleProxyStatusPill();
     const urlChk = document.getElementById("set-url-interception");
     if (urlChk) {
       urlChk.checked = !!(state.settings.url_interception_live ?? state.settings.url_interception_enabled);
     }
+    const qrChk = document.getElementById("set-qr-sms-helper");
+    if (qrChk) qrChk.checked = !!state.settings.enable_google_qr_sms_helper;
   }
 
   // Sync custom selects
@@ -3216,7 +3670,6 @@ function openSettingsModal() {
   syncCustomSelect(selDev);
   syncCustomSelect(document.getElementById("set-preferred-browser"));
   syncCustomSelect(document.getElementById("set-browser-lang"));
-  syncCustomSelect(document.getElementById("set-default-start-url"));
   onPreferredBrowserChange();
 
   const offsetEl = document.getElementById("lbl-totp-offset");
@@ -3224,7 +3677,30 @@ function openSettingsModal() {
     const off = Number(state.settings?.totp_offset_seconds || 0);
     offsetEl.textContent = `${off > 0 ? "+" : ""}${off} 秒`;
   }
+  const offsetInp = document.getElementById("set-totp-offset-seconds");
+  if (offsetInp) offsetInp.value = String(Number(state.settings?.totp_offset_seconds || 0));
+
+  ["set-master-current-pwd", "set-master-new-pwd", "set-master-confirm-pwd"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.value = "";
+  });
+
   loadBackupsList();
+  try {
+    const detected = await invokeGoogleRpc("detectBrowserKernels");
+    if (detected && detected.settings) {
+      _applySettingsDtoToModal(detected.settings);
+    }
+  } catch (e) {
+    try {
+      const appState = await invokeGoogleRpc("getAppState");
+      if (appState && appState.settings) {
+        _applySettingsDtoToModal(appState.settings);
+      }
+    } catch (innerErr) {
+      console.warn("Load Google settings metadata skipped:", innerErr);
+    }
+  }
 }
 
 function closeSettingsModal() {
@@ -3233,30 +3709,59 @@ function closeSettingsModal() {
 }
 
 function switchSettingsTab(tabName) {
-  state.currentDictTab = tabName;
+  let activeMainTab = tabName;
+  let activeSubTab = null;
+  if (tabName === "dicts") {
+    activeSubTab = state._lastDictSubTab || "dict-account_type";
+  } else if (tabName === "attrs" || tabName === "custom-subs" || tabName.startsWith("dict-")) {
+    activeMainTab = "dicts";
+    activeSubTab = tabName;
+    state._lastDictSubTab = tabName;
+  }
+
+  state.currentDictTab = activeSubTab || activeMainTab;
   document.querySelectorAll(".settings-tab-btn").forEach((btn) => {
-    btn.classList.toggle("active", btn.getAttribute("data-tab") === tabName);
+    btn.classList.toggle("active", btn.getAttribute("data-tab") === activeMainTab);
   });
 
   const paneGeneral = document.getElementById("pane-general");
+  const paneBrowser = document.getElementById("pane-browser");
+  const paneBackup = document.getElementById("pane-backup");
+  const paneDictsUnified = document.getElementById("pane-dicts-unified");
   const paneDicts = document.getElementById("pane-dicts");
+  const paneCustomSubs = document.getElementById("pane-custom-subs");
   const paneAttrs = document.getElementById("pane-attrs");
 
-  if (tabName === "general") {
-    if (paneGeneral) paneGeneral.style.display = "block";
-    if (paneDicts) paneDicts.style.display = "none";
-    if (paneAttrs) paneAttrs.style.display = "none";
-  } else if (tabName === "attrs") {
-    if (paneGeneral) paneGeneral.style.display = "none";
-    if (paneDicts) paneDicts.style.display = "none";
-    if (paneAttrs) paneAttrs.style.display = "block";
-    renderAttributesPane();
-  } else {
-    if (paneGeneral) paneGeneral.style.display = "none";
-    if (paneDicts) paneDicts.style.display = "block";
-    if (paneAttrs) paneAttrs.style.display = "none";
-    const dictType = tabName.replace("dict-", "");
-    renderDictPane(dictType);
+  if (paneGeneral) paneGeneral.style.display = activeMainTab === "general" ? "block" : "none";
+  if (paneBrowser) paneBrowser.style.display = activeMainTab === "browser" ? "block" : "none";
+  if (paneBackup) paneBackup.style.display = activeMainTab === "backup" ? "block" : "none";
+  if (paneDictsUnified) paneDictsUnified.style.display = activeMainTab === "dicts" ? "block" : "none";
+
+  if (activeMainTab === "browser") {
+    onClickRefreshKernels(true);
+  }
+
+  if (activeMainTab === "dicts") {
+    const targetSub = activeSubTab || "dict-account_type";
+    document.querySelectorAll(".settings-sub-tab-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.getAttribute("data-subtab") === targetSub);
+    });
+    if (targetSub === "attrs") {
+      if (paneDicts) paneDicts.style.display = "none";
+      if (paneCustomSubs) paneCustomSubs.style.display = "none";
+      if (paneAttrs) paneAttrs.style.display = "block";
+      renderAttributesPane();
+    } else if (targetSub === "custom-subs") {
+      if (paneDicts) paneDicts.style.display = "none";
+      if (paneAttrs) paneAttrs.style.display = "none";
+      if (paneCustomSubs) paneCustomSubs.style.display = "block";
+      renderCustomSubscriptionsPane();
+    } else {
+      if (paneDicts) paneDicts.style.display = "block";
+      if (paneCustomSubs) paneCustomSubs.style.display = "none";
+      if (paneAttrs) paneAttrs.style.display = "none";
+      renderDictPane(targetSub.replace("dict-", ""));
+    }
   }
 }
 
@@ -3423,7 +3928,18 @@ async function confirmDeleteDict(dictId) {
 function onPreferredBrowserChange() {
   const pref = document.getElementById("set-preferred-browser")?.value || "auto";
   const grp = document.getElementById("set-custom-browser-group");
-  if (grp) grp.style.display = pref === "custom" ? "block" : "none";
+  if (grp) {
+    grp.style.display = "block";
+    const lbl = grp.querySelector("label");
+    if (lbl) {
+      lbl.textContent =
+        pref === "fp_chromium"
+          ? "Fingerprint-Chromium 路径 (chrome.exe)"
+          : pref === "custom"
+          ? "自定义 Chromium 内核浏览器路径 (.exe)"
+          : "自定义 / FP-Chromium 路径 (留空自动检测)";
+    }
+  }
 }
 
 async function onClickPickBrowserExe() {
@@ -3433,7 +3949,7 @@ async function onClickPickBrowserExe() {
       const inp = document.getElementById("set-custom-browser-path");
       if (inp) inp.value = res.path;
       const prefSel = document.getElementById("set-preferred-browser");
-      if (prefSel) {
+      if (prefSel && prefSel.value !== "fp_chromium") {
         prefSel.value = "custom";
         syncCustomSelect(prefSel);
       }
@@ -3444,6 +3960,552 @@ async function onClickPickBrowserExe() {
   }
 }
 
+async function onClickPickCamoufoxExe() {
+  try {
+    const res = await invokeGoogleRpc("pickCamoufoxExecutable");
+    if (res && !res.canceled && res.path) {
+      const inp = document.getElementById("set-camoufox-path");
+      if (inp) inp.value = res.path;
+    }
+  } catch (err) {
+    showToast("选择 Camoufox 路径失败: " + err.message);
+  }
+}
+
+function setStartUrlPreset(url) {
+  const inp = document.getElementById("set-default-start-url");
+  if (inp) inp.value = url;
+}
+
+async function onClickRefreshKernels(silent = false) {
+  const btn = document.getElementById("btn-refresh-kernels");
+  if (btn && !silent) btn.disabled = true;
+  try {
+    const customBrowserPath = (document.getElementById("set-custom-browser-path")?.value || "").trim();
+    const camoufoxPath = (document.getElementById("set-camoufox-path")?.value || "").trim();
+    const res = await invokeGoogleRpc("detectBrowserKernels", { customBrowserPath, camoufoxPath });
+    if (res?.settings) {
+      _applySettingsDtoToModal(res.settings);
+    }
+    if (!silent) {
+      const ks = _resolveKernelStatusMap(res?.settings || {});
+      showToast(
+        `内核检测完成：FP-Chromium ${ks.fp_chromium.installed ? "✓ 已部署" : "未部署"} · Camoufox ${
+          ks.camoufox.installed ? "✓ 已部署" : "未部署"
+        }`
+      );
+    }
+  } catch (err) {
+    if (!silent) showToast("刷新内核检测失败: " + err.message);
+  } finally {
+    if (btn && !silent) btn.disabled = false;
+  }
+}
+
+async function onClickOpenKernelFolder(kernel) {
+  try {
+    const res = await invokeGoogleRpc("openKernelFolder", { kernel });
+    if (res?.path) showToast("已打开内核目录: " + res.path);
+  } catch (err) {
+    showToast("打开内核目录失败: " + err.message);
+  }
+}
+
+async function onClickDeployCamoufox() {
+  const installed = !!state.kernelStatus?.camoufox?.installed;
+  const force = installed;
+  if (
+    force &&
+    typeof window.confirm === "function" &&
+    !window.confirm("检测到本地已部署 Camoufox 内核，确定要重新下载并覆盖当前内核吗？")
+  ) {
+    return;
+  }
+  const btn = document.getElementById("btn-deploy-camoufox");
+  if (btn) btn.disabled = true;
+  try {
+    showToast(
+      force
+        ? "⏳ 正在重新下载并覆盖 Camoufox 开源指纹内核，请稍候..."
+        : "⏳ 正在自动部署 Camoufox 开源指纹内核，请稍候..."
+    );
+    const res = await invokeGoogleRpc("autoDeployCamoufoxKernel", { force });
+    if (res && res.path) {
+      const inp = document.getElementById("set-camoufox-path");
+      if (inp) inp.value = res.path;
+      if (res.settings) _applySettingsDtoToModal(res.settings);
+      __kvRefreshGoogleIframe();
+      showToast(
+        res.alreadyInstalled
+          ? "✓ 检测到本地已部署 Camoufox 内核，已直接关联，无需重复下载"
+          : "✓ Camoufox 内核已部署就绪"
+      );
+    }
+  } catch (err) {
+    showToast("部署 Camoufox 失败: " + err.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function onClickDeployFpChromium() {
+  const installed = !!state.kernelStatus?.fp_chromium?.installed;
+  const force = installed;
+  if (
+    force &&
+    typeof window.confirm === "function" &&
+    !window.confirm("检测到本地已部署 Fingerprint-Chromium 内核，确定要重新下载并覆盖当前内核吗？")
+  ) {
+    return;
+  }
+  const btn = document.getElementById("btn-deploy-fp-chromium");
+  if (btn) btn.disabled = true;
+  try {
+    showToast(
+      force
+        ? "⏳ 正在重新下载并覆盖 Fingerprint-Chromium 内核，请稍候..."
+        : "⏳ 正在自动部署 Fingerprint-Chromium 内核，请稍候..."
+    );
+    const res = await invokeGoogleRpc("autoDeployFpChromiumKernel", { force });
+    if (res && res.path) {
+      const inp = document.getElementById("set-custom-browser-path");
+      if (inp && !inp.value.trim()) inp.value = res.path;
+      if (res.settings) _applySettingsDtoToModal(res.settings);
+      __kvRefreshGoogleIframe();
+      showToast(
+        res.alreadyInstalled
+          ? "✓ 检测到本地已部署 Fingerprint-Chromium 内核，已直接关联，无需重复下载"
+          : "✓ Fingerprint-Chromium 内核已部署就绪"
+      );
+    }
+  } catch (err) {
+    showToast("部署 Fingerprint-Chromium 失败: " + err.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function onToggleQrSmsHelper(enable) {
+  try {
+    const res = await invokeGoogleRpc("toggleGoogleQrSmsHelper", { enable: !!enable });
+    state.settings = { ...(state.settings || {}), enable_google_qr_sms_helper: !!res.enabled };
+    __kvRefreshGoogleIframe();
+    showToast(
+      res.enabled
+        ? "✓ 已启用 Google 扫码降级短信助手（建议过完短信后关闭保持纯净）"
+        : "✓ 已关闭 QR 降级短信助手，浏览时保持零插件纯净"
+    );
+  } catch (err) {
+    showToast("切换 QR 助手失败: " + err.message);
+  }
+}
+
+async function onClickOpenQrSmsFolder() {
+  try {
+    const res = await invokeGoogleRpc("openGoogleQrSmsHelperFolder");
+    if (res?.path) showToast("已打开插件目录: " + res.path);
+  } catch (err) {
+    showToast("打开目录失败: " + err.message);
+  }
+}
+
+async function onClickOpenDataFolder() {
+  try {
+    await invokeGoogleRpc("openDataFolder");
+  } catch (err) {
+    showToast("打开数据目录失败: " + err.message);
+  }
+}
+
+function setExportTplPreset(tpl) {
+  const inp = document.getElementById("set-default-export-template");
+  if (inp) inp.value = tpl;
+}
+
+async function onClickSaveMasterPassword() {
+  const currentPassword = document.getElementById("set-master-current-pwd")?.value || "";
+  const newPassword = document.getElementById("set-master-new-pwd")?.value || "";
+  const confirmPassword = document.getElementById("set-master-confirm-pwd")?.value || "";
+  if (newPassword.length < 4) {
+    showToast("新主密码至少需要 4 个字符");
+    return;
+  }
+  if (newPassword !== confirmPassword) {
+    showToast("两次输入的新主密码不一致");
+    return;
+  }
+  try {
+    const res = await invokeGoogleRpc("setMasterPassword", { currentPassword, newPassword });
+    if (res?.settings) _applySettingsDtoToModal(res.settings);
+    __kvRefreshGoogleIframe();
+    showToast("✓ 启动主密码已更新生效");
+  } catch (err) {
+    showToast("设置主密码失败: " + err.message);
+  }
+}
+
+async function onClickDisableMasterPassword() {
+  const currentPassword = document.getElementById("set-master-current-pwd")?.value || "";
+  try {
+    const res = await invokeGoogleRpc("disableMasterPassword", { currentPassword });
+    if (res?.settings) _applySettingsDtoToModal(res.settings);
+    __kvRefreshGoogleIframe();
+    showToast("已恢复 Windows DPAPI 本机免密透明加密");
+  } catch (err) {
+    showToast("关闭主密码失败: " + err.message);
+  }
+}
+
+async function onClickExportAgbak() {
+  const password = document.getElementById("set-agbak-password")?.value || "";
+  if (password.length < 4) {
+    showToast("请输入至少 4 位的传输加密密码");
+    return;
+  }
+  try {
+    const res = await invokeGoogleRpc("exportPortableBackupFile", { password });
+    if (res?.saved && res.filePath) {
+      showToast(`✓ 已导出跨电脑加密备份: ${res.filePath}`);
+    }
+  } catch (err) {
+    showToast("导出失败: " + err.message);
+  }
+}
+
+async function onClickImportAgbak() {
+  const password = document.getElementById("set-agbak-password")?.value || "";
+  const duplicateStrategy = document.getElementById("set-agbak-strategy")?.value || "overwrite";
+  if (!password) {
+    showToast("请输入导入备份所需的传输加密密码");
+    return;
+  }
+  try {
+    const res = await invokeGoogleRpc("importPortableBackupFile", { password, duplicateStrategy });
+    if (res && !res.canceled && res.result) {
+      const r = res.result;
+      showToast(`✓ 导入完成：新增 ${r.inserted || 0} 条，更新 ${r.updated || 0} 条，跳过 ${r.skipped || 0} 条`);
+      await loadDashboard();
+      __kvRefreshGoogleIframe();
+    }
+  } catch (err) {
+    showToast("导入还原失败: " + err.message);
+  }
+}
+
+function toggleAgbakPasteBox() {
+  const box = document.getElementById("agbak-paste-box");
+  if (!box) return;
+  box.style.display = box.style.display === "none" ? "block" : "none";
+}
+
+async function onClickPasteAgbakClipboard() {
+  try {
+    const res = await invokeGoogleRpc("getClipboardText");
+    const ta = document.getElementById("set-agbak-raw");
+    if (ta && res?.text) ta.value = res.text;
+  } catch (err) {
+    showToast("读取剪贴板失败: " + err.message);
+  }
+}
+
+async function onClickImportAgbakText() {
+  const rawPackageContent = (document.getElementById("set-agbak-raw")?.value || "").trim();
+  const password = document.getElementById("set-agbak-password")?.value || "";
+  const duplicateStrategy = document.getElementById("set-agbak-strategy")?.value || "overwrite";
+  if (!rawPackageContent) {
+    showToast("请先粘贴 AGBAK1:... 加密备份内容");
+    return;
+  }
+  if (rawPackageContent.startsWith("AGBAK1:") && password.length < 4) {
+    showToast("请输入备份包的解密密码（至少 4 位）");
+    return;
+  }
+  try {
+    const res = await invokeGoogleRpc("importPortableBackupFile", {
+      password,
+      duplicateStrategy,
+      rawPackageContent,
+    });
+    if (res && !res.canceled && res.result) {
+      const r = res.result;
+      const ta = document.getElementById("set-agbak-raw");
+      if (ta) ta.value = "";
+      showToast(`✓ 解密导入完成：新增 ${r.inserted || 0} 条，更新 ${r.updated || 0} 条，跳过 ${r.skipped || 0} 条`);
+      await loadDashboard();
+      __kvRefreshGoogleIframe();
+    }
+  } catch (err) {
+    showToast("解密导入失败: " + err.message);
+  }
+}
+
+function _getCustomSubsList() {
+  const list = state.googleSettingsDto?.customSubscriptions;
+  return Array.isArray(list) ? list : [];
+}
+
+function selectSubColor(colorKey) {
+  state.selectedSubColor = KV_SUB_COLOR_PALETTE[colorKey] ? colorKey : "purple";
+  const grid = document.getElementById("sub-color-grid");
+  if (grid) {
+    grid.querySelectorAll(".sub-color-chip").forEach((chip) => {
+      chip.classList.toggle("active", chip.getAttribute("data-color") === state.selectedSubColor);
+    });
+  }
+  updateSubPreview();
+}
+
+function pickSubIcon(emoji) {
+  const inp = document.getElementById("sub-icon-input");
+  if (inp) inp.value = emoji || "⭐";
+  updateSubPreview();
+}
+
+function onSubNameInput(val) {
+  const shortInp = document.getElementById("sub-short-input");
+  if (shortInp && !shortInp.dataset.touched) {
+    shortInp.value = String(val || "").slice(0, 8);
+  }
+  updateSubPreview();
+}
+
+function updateSubPreview() {
+  const name = (document.getElementById("sub-name-input")?.value || "").trim();
+  const shortVal = (document.getElementById("sub-short-input")?.value || "").trim();
+  const icon = (document.getElementById("sub-icon-input")?.value || "").trim() || "⭐";
+  const preview = document.getElementById("sub-live-preview");
+  if (preview) {
+    preview.setAttribute("data-color", state.selectedSubColor || "purple");
+    preview.textContent = `${icon} ${shortVal || name || "订阅名称"}`;
+  }
+}
+
+function cancelCustomSubscriptionEdit() {
+  state.editingCustomSubKey = null;
+  const titleEl = document.getElementById("sub-form-title");
+  if (titleEl) titleEl.textContent = "新增自定义订阅种类（与 Google 工作台实时联动）";
+  const cancelBtn = document.getElementById("btn-cancel-custom-sub");
+  if (cancelBtn) cancelBtn.style.display = "none";
+  const saveBtn = document.getElementById("btn-save-custom-sub");
+  if (saveBtn) saveBtn.textContent = "保存为新订阅种类";
+  const nameInp = document.getElementById("sub-name-input");
+  const shortInp = document.getElementById("sub-short-input");
+  const iconInp = document.getElementById("sub-icon-input");
+  if (nameInp) nameInp.value = "";
+  if (shortInp) {
+    shortInp.value = "";
+    delete shortInp.dataset.touched;
+  }
+  if (iconInp) iconInp.value = "⭐";
+  selectSubColor("purple");
+}
+
+function editCustomSubscription(key) {
+  const list = _getCustomSubsList();
+  const target = list.find((s) => String(s.key || "").toLowerCase() === String(key || "").toLowerCase());
+  if (!target) return;
+  state.editingCustomSubKey = target.key;
+  const titleEl = document.getElementById("sub-form-title");
+  if (titleEl) titleEl.textContent = `编辑自定义订阅：「${target.label}」`;
+  const cancelBtn = document.getElementById("btn-cancel-custom-sub");
+  if (cancelBtn) cancelBtn.style.display = "inline-flex";
+  const saveBtn = document.getElementById("btn-save-custom-sub");
+  if (saveBtn) saveBtn.textContent = "更新订阅种类";
+  const nameInp = document.getElementById("sub-name-input");
+  const shortInp = document.getElementById("sub-short-input");
+  const iconInp = document.getElementById("sub-icon-input");
+  if (nameInp) nameInp.value = target.label || "";
+  if (shortInp) {
+    shortInp.value = target.shortLabel || "";
+    shortInp.dataset.touched = "1";
+  }
+  if (iconInp) iconInp.value = target.icon || "⭐";
+  selectSubColor(target.color || "purple");
+}
+
+async function saveCustomSubscriptionForm() {
+  const trimmedName = (document.getElementById("sub-name-input")?.value || "").trim();
+  if (!trimmedName) {
+    showToast("请输入订阅种类全名");
+    return;
+  }
+  const shortRaw = (document.getElementById("sub-short-input")?.value || "").trim();
+  const cleanShort = (shortRaw || trimmedName).slice(0, 8);
+  const icon = (document.getElementById("sub-icon-input")?.value || "").trim() || "⭐";
+  const colorKey = KV_SUB_COLOR_PALETTE[state.selectedSubColor] ? state.selectedSubColor : "purple";
+  const colorMeta = KV_SUB_COLOR_PALETTE[colorKey];
+
+  const newPreset = {
+    key: trimmedName,
+    label: trimmedName,
+    shortLabel: cleanShort,
+    icon,
+    color: colorKey,
+    badgeClass: colorMeta.badgeClass,
+    dotClass: colorMeta.dotClass,
+    isCustom: true,
+  };
+
+  const prevList = _getCustomSubsList();
+  let merged = [];
+  if (state.editingCustomSubKey) {
+    const editLow = state.editingCustomSubKey.toLowerCase();
+    merged = prevList.map((s) => (String(s.key || "").toLowerCase() === editLow ? newPreset : s));
+    if (!merged.some((s) => String(s.key || "").toLowerCase() === trimmedName.toLowerCase())) {
+      merged.push(newPreset);
+    }
+  } else {
+    merged = [
+      ...prevList.filter(
+        (s) =>
+          String(s.key || "").toLowerCase() !== trimmedName.toLowerCase() &&
+          String(s.label || "").toLowerCase() !== trimmedName.toLowerCase()
+      ),
+      newPreset,
+    ];
+  }
+
+  try {
+    const res = await invokeGoogleRpc("saveCustomSubscriptions", { subscriptions: merged });
+    const updatedList = res?.customSubscriptions || merged;
+    if (!state.googleSettingsDto) state.googleSettingsDto = {};
+    state.googleSettingsDto.customSubscriptions = updatedList;
+    const wasEditing = !!state.editingCustomSubKey;
+    cancelCustomSubscriptionEdit();
+    renderCustomSubscriptionsPane();
+    __kvRefreshGoogleIframe();
+    showToast(wasEditing ? `✓ 已更新订阅种类「${trimmedName}」` : `✓ 已保存订阅种类「${trimmedName}」`);
+  } catch (err) {
+    showToast("保存订阅种类失败: " + err.message);
+  }
+}
+
+async function deleteCustomSubscription(key, label) {
+  if (
+    typeof window.confirm === "function" &&
+    !window.confirm(`确定要移除自定义订阅种类「${label}」吗？`)
+  ) {
+    return;
+  }
+  try {
+    const res = await invokeGoogleRpc("deleteCustomSubscription", { key, clearAccounts: false });
+    const updatedList =
+      res?.customSubscriptions || _getCustomSubsList().filter((s) => s.key !== key);
+    if (!state.googleSettingsDto) state.googleSettingsDto = {};
+    state.googleSettingsDto.customSubscriptions = updatedList;
+    if (state.editingCustomSubKey === key) cancelCustomSubscriptionEdit();
+    renderCustomSubscriptionsPane();
+    __kvRefreshGoogleIframe();
+    showToast(`✓ 已移除自定义订阅「${label}」`);
+  } catch (err) {
+    showToast("删除订阅种类失败: " + err.message);
+  }
+}
+
+async function onClickCustomSubAction(btn, action) {
+  const key = btn?.getAttribute("data-sub-key") || "";
+  const label = btn?.getAttribute("data-sub-label") || key;
+  if (!key) return;
+  if (action === "edit") {
+    editCustomSubscription(key);
+  } else if (action === "delete") {
+    await deleteCustomSubscription(key, label);
+  }
+}
+
+async function renderCustomSubscriptionsPane() {
+  if (!state.googleSettingsDto) {
+    try {
+      const appState = await invokeGoogleRpc("getAppState");
+      if (appState?.settings) state.googleSettingsDto = appState.settings;
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  const colorGrid = document.getElementById("sub-color-grid");
+  if (colorGrid) {
+    colorGrid.innerHTML = Object.entries(KV_SUB_COLOR_PALETTE)
+      .map(
+        ([k, c]) => `
+        <button type="button" class="sub-color-chip ${state.selectedSubColor === k ? "active" : ""}" data-color="${escapeHtml(k)}" onclick="selectSubColor('${escapeHtml(k)}')">
+          <span style="width:8px;height:8px;border-radius:50%;background:${escapeHtml(c.dotHex)};"></span>
+          <span>${escapeHtml(c.label)}</span>
+        </button>
+      `
+      )
+      .join("");
+  }
+
+  const shortInp = document.getElementById("sub-short-input");
+  if (shortInp && !shortInp._kvTouchedHooked) {
+    shortInp._kvTouchedHooked = true;
+    shortInp.addEventListener("input", () => {
+      shortInp.dataset.touched = shortInp.value.trim() ? "1" : "";
+    });
+  }
+
+  const counts = {};
+  (state.accounts || []).forEach((a) => {
+    const fp = a.fp_config && typeof a.fp_config === "object" ? a.fp_config : {};
+    const plan = String(a.subscription_plan || fp.subscription_plan || "").trim().toLowerCase();
+    if (!plan || plan === "none" || plan === "无" || plan === "无订阅") return;
+    counts[plan] = (counts[plan] || 0) + 1;
+  });
+
+  const customSubs = _getCustomSubsList();
+  const titleEl = document.getElementById("custom-subs-count-title");
+  if (titleEl) titleEl.textContent = `我的自定义订阅种类 (${customSubs.length})`;
+
+  const customListEl = document.getElementById("custom-subs-list");
+  if (customListEl) {
+    if (customSubs.length === 0) {
+      customListEl.innerHTML = `<div class="backup-empty" style="grid-column:1/-1;">暂未添加自定义订阅种类，请在上方创建。</div>`;
+    } else {
+      customListEl.innerHTML = customSubs
+        .map((sub) => {
+          const cnt =
+            counts[String(sub.key || "").toLowerCase()] ||
+            counts[String(sub.label || "").toLowerCase()] ||
+            0;
+          return `
+            <div class="sub-item-card">
+              <div class="sub-item-meta">
+                <span class="sub-pill-badge" data-color="${escapeHtml(sub.color || "purple")}">${escapeHtml(
+                  `${sub.icon || "⭐"} ${sub.shortLabel || sub.label}`
+                )}</span>
+                <span class="sub-item-label" title="${escapeHtml(sub.label)}">${escapeHtml(sub.label)} (${cnt})</span>
+              </div>
+              <div class="dict-ops">
+                <button type="button" class="tool-link" data-sub-key="${escapeHtml(sub.key)}" onclick="onClickCustomSubAction(this, 'edit')">编辑</button>
+                <button type="button" class="tool-link danger" data-sub-key="${escapeHtml(sub.key)}" data-sub-label="${escapeHtml(sub.label)}" onclick="onClickCustomSubAction(this, 'delete')">删除</button>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+    }
+  }
+
+  const builtinEl = document.getElementById("builtin-subs-list");
+  if (builtinEl) {
+    builtinEl.innerHTML = KV_BUILTIN_SUB_PRESETS.map((p) => {
+      const cnt = counts[p.key.toLowerCase()] || counts[p.label.toLowerCase()] || 0;
+      return `
+        <div class="sub-item-card">
+          <div class="sub-item-meta">
+            <span class="sub-pill-badge" data-color="${escapeHtml(p.color)}">${escapeHtml(`${p.icon} ${p.shortLabel}`)}</span>
+            <span class="sub-item-label">${escapeHtml(p.label)}</span>
+          </div>
+          <span style="font-size:11px;color:var(--text-muted);white-space:nowrap;">${cnt} 个账号</span>
+        </div>
+      `;
+    }).join("");
+  }
+
+  updateSubPreview();
+}
+
 async function saveGeneralSettings() {
   const viewMode = document.getElementById("set-default-view")?.value || "compact";
   const totpInterval = parseInt(document.getElementById("set-totp-interval")?.value, 10) || 30;
@@ -3451,14 +4513,48 @@ async function saveGeneralSettings() {
   const defDev = document.getElementById("set-default-device-tag")?.value || "主机";
   const preferredBrowser = document.getElementById("set-preferred-browser")?.value || "auto";
   const customBrowserPath = (document.getElementById("set-custom-browser-path")?.value || "").trim();
+  const camoufoxPath = (document.getElementById("set-camoufox-path")?.value || "").trim();
   const defaultBrowserLang = document.getElementById("set-browser-lang")?.value || "match_region";
   const defaultStartUrl = document.getElementById("set-default-start-url")?.value || "https://myaccount.google.com/";
   const autoProbeGeo = !!document.getElementById("set-auto-probe-geo")?.checked;
   const urlIntercept = !!document.getElementById("set-url-interception")?.checked;
+  const googleProxyEnabled = !!document.getElementById("set-google-proxy-enabled")?.checked;
+  const enableQrSmsHelper = !!document.getElementById("set-qr-sms-helper")?.checked;
+  const autoCheckGcp = !!document.getElementById("set-auto-check-gcp")?.checked;
+
+  const defaultExportTemplate = (document.getElementById("set-default-export-template")?.value || "").trim() || "{email}----{password}----{twoFaSecret}";
+  const smartTotpCopy = !!document.getElementById("set-smart-totp-copy")?.checked;
+  const maskSensitiveFields = !!document.getElementById("set-mask-sensitive")?.checked;
+  const maskEmailAccount = !!document.getElementById("set-mask-email")?.checked;
+  const totpOffsetSeconds = parseInt(document.getElementById("set-totp-offset-seconds")?.value || "0", 10) || 0;
+  const oauthClientId = (document.getElementById("set-oauth-client-id")?.value || "").trim();
+  const oauthClientSecret = (document.getElementById("set-oauth-client-secret")?.value || "").trim();
+  const oauthScopes = (document.getElementById("set-oauth-scopes")?.value || "").trim() || "openid email profile";
 
   const urlChk = document.getElementById("set-url-interception");
   const prevIntercept = !!(state.settings?.url_interception_live ?? state.settings?.url_interception_enabled);
   try {
+    await invokeGoogleRpc("savePreferences", {
+      totpOffsetSeconds,
+      defaultExportTemplate,
+      smartTotpCopy,
+      maskSensitiveFields,
+      maskEmailAccount,
+    });
+    await invokeGoogleRpc("saveBrowserSettings", {
+      preferredBrowser,
+      customBrowserPath,
+      camoufoxPath,
+      defaultStartUrl,
+      defaultBrowserLang,
+      autoCheckGcpOnWarmup: autoCheckGcp,
+      enableGoogleQrSmsHelper: enableQrSmsHelper,
+      googleProxyEnabled,
+      autoProbeGeoOnLaunch: autoProbeGeo,
+      oauthClientId,
+      oauthClientSecret,
+      oauthScopes,
+    });
     const updated = await callApi("save_settings", {
       view_mode: viewMode,
       totp_interval: totpInterval,
@@ -3466,9 +4562,13 @@ async function saveGeneralSettings() {
       default_device_tag: defDev,
       preferred_browser: preferredBrowser,
       custom_browser_path: customBrowserPath,
+      camoufox_path: camoufoxPath,
       default_browser_lang: defaultBrowserLang,
       default_start_url: defaultStartUrl,
       auto_probe_geo_on_launch: autoProbeGeo,
+      google_proxy_enabled: googleProxyEnabled,
+      enable_google_qr_sms_helper: enableQrSmsHelper,
+      totp_offset_seconds: totpOffsetSeconds,
     });
     state.settings = updated;
     if (urlIntercept !== prevIntercept) {
@@ -3479,14 +4579,16 @@ async function saveGeneralSettings() {
         showToast((tRes && tRes.error) || "外链接管切换失败，其余设置已保存");
         applyViewMode(viewMode, false);
         await loadDashboard();
+        __kvRefreshGoogleIframe();
         return;
       }
       state.settings.url_interception_live = !!tRes.enabled;
     }
-    showToast("✓ 系统常用设置与浏览器防风控配置已保存");
+    showToast("✓ 全部系统设置、内核路径与代理策略已保存生效");
     applyViewMode(viewMode, false);
     closeSettingsModal();
     await loadDashboard();
+    __kvRefreshGoogleIframe();
   } catch (err) {
     showToast("保存设置失败: " + err.message);
   }

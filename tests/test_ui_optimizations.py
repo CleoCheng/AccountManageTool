@@ -87,20 +87,26 @@ def test_settings_modal_sort_mode_and_open_count_in_ui(tmp_path: Path, monkeypat
             assert saved["default_start_url"] == "https://mail.google.com/"
             assert saved["auto_probe_geo_on_launch"] is False
 
-            # Switching to ChatGPT keeps RT/OAuth & Appeal hidden
+            # Switching to ChatGPT keeps RT/OAuth & Appeal hidden and shows native cards
             page.evaluate('setFilterType("ChatGPT")')
             page.wait_for_function('state.filterType === "ChatGPT"')
             playwright.expect(btn_rt).to_be_hidden()
             playwright.expect(btn_appeal).to_be_hidden()
+            playwright.expect(page.locator("#google-workbench-host")).to_be_hidden()
 
-            # Switching to Google shows RT/OAuth & Appeal buttons
+            # Switching to Google embeds the Google Workbench iframe cleanly and hides legacy buttons
             page.evaluate('setFilterType("Google")')
             page.wait_for_function('state.filterType === "Google"')
-            playwright.expect(btn_rt).to_be_visible()
-            playwright.expect(btn_appeal).to_be_visible()
+            playwright.expect(page.locator("#google-workbench-host")).to_be_visible()
+            assert "google/index.html?embed=keyvault" in (
+                page.locator("#google-workbench-frame").get_attribute("src") or ""
+            )
+            playwright.expect(btn_rt).to_be_hidden()
+            playwright.expect(btn_appeal).to_be_hidden()
+            assert saved["google_proxy_enabled"] is False
 
-            # Appeal modal shows ONLY abnormal/unavailable Google accounts (never healthy Google or ChatGPT)
-            btn_appeal.click()
+            # Appeal modal helper still shows ONLY abnormal/unavailable Google accounts
+            page.evaluate("openAppealModal()")
             page.locator("#appeal-modal").wait_for(state="visible")
             page.wait_for_function("document.querySelectorAll('#appeal-account-select option').length === 3")
             appeal_wrap = page.locator('.c-select-container[data-for-id="appeal-account-select"]')
@@ -120,8 +126,8 @@ def test_settings_modal_sort_mode_and_open_count_in_ui(tmp_path: Path, monkeypat
             assert page.evaluate("document.getElementById('appeal-account-select').value") == str(g_captcha["id"])
             page.evaluate("closeAppealModal()")
 
-            # RT modal shows ONLY Google accounts (4 Google accounts, not ChatGPT)
-            btn_rt.click()
+            # RT modal helper still shows ONLY Google accounts (4 Google accounts, not ChatGPT)
+            page.evaluate("openRtOAuthModal()")
             page.locator("#rt-oauth-modal").wait_for(state="visible")
             page.wait_for_function("document.querySelectorAll('#rt-modal-account-select option').length === 4")
             rt_wrap = page.locator('.c-select-container[data-for-id="rt-modal-account-select"]')
@@ -277,14 +283,9 @@ def test_custom_antigravity_tier_ultra_renders_and_switches_in_ui(tmp_path: Path
             page.goto((Path(__file__).parents[1] / "web" / "index.html").as_uri())
             page.wait_for_function("state.accounts.length === 1")
 
-            # Filter dropdown includes custom Ultra option with icon when viewing Google platform
-            page.evaluate('setFilterType("Google")')
-            page.wait_for_function('state.filterType === "Google"')
-            ultra_opt = page.locator('#filter-antigravity_tier option[value="Ultra"]')
-            assert ultra_opt.count() == 1
-            ultra_opt_text = ultra_opt.inner_text()
-            assert "⚡" in ultra_opt_text and "Ultra" in ultra_opt_text
-
+            # On All platform view, card & table quick-switch popovers support Ultra with icon and persist it
+            page.evaluate('setFilterType("All")')
+            page.wait_for_function('state.filterType === "All"')
             # Card quick-switch popover includes Ultra with icon and persists it
             card = page.locator(f'article.u-card[data-id="{g_acc["id"]}"]')
             card.locator(".u-ag-btn").click()
@@ -309,15 +310,16 @@ def test_custom_antigravity_tier_ultra_renders_and_switches_in_ui(tmp_path: Path
             row_btn.click()
             playwright.expect(page.locator(f'#ag-menu-{g_acc["id"]} button[data-tier="Ultra"].active')).to_be_visible()
 
-            # Filtering by Ultra matches the account and applies ag-select-ultra styling
-            page.evaluate('setAntigravityFilter("Ultra")')
-            page.wait_for_function("state.antigravityFilter === 'Ultra' && state.accounts.length === 1")
-            assert "ag-select-ultra" in (page.locator("#filter-antigravity_tier").get_attribute("class") or "")
-
             # Edit modal radio checks Ultra cleanly
             page.evaluate(f"openEditModal({g_acc['id']})")
             page.locator("#account-modal").wait_for(state="visible")
             assert page.evaluate("document.querySelector('input[name=\"antigravity_tier\"][value=\"Ultra\"]')?.checked") is True
+            page.keyboard.press("Escape")
+
+            # Switching to Google loads embedded React Google Workbench seamlessly
+            page.evaluate('setFilterType("Google")')
+            page.wait_for_function('state.filterType === "Google"')
+            playwright.expect(page.locator("#google-workbench-host")).to_be_visible()
 
             assert not errors
             browser.close()
@@ -529,6 +531,129 @@ def test_sold_health_status_hides_browser_buttons_in_ui(tmp_path: Path, monkeypa
             chat_card.locator(".u-health-popover button.health-opt", has_text="可用 (正常使用)").click()
             page.wait_for_function(f"state.accounts.find(a => a.id === {c_active['id']})?.health_status === '可用'")
             playwright.expect(chat_card.locator(".btn-browser")).to_be_visible()
+
+            assert not errors
+            browser.close()
+    finally:
+        api._shutdown()
+
+
+def test_unified_kernel_selector_and_profile_actions_in_ui(tmp_path: Path, monkeypatch):
+    import src.google_rpc_router as grr
+
+    playwright = pytest.importorskip("playwright.sync_api")
+    exe = find_chromium_executable()
+    if not exe:
+        pytest.skip("Requires an installed Chromium browser")
+
+    api = AccountApi(tmp_path / "data")
+    chat = api.save_account({
+        "account_type": "ChatGPT",
+        "account": "ui_kernel_chat@example.com",
+        "password": "pw",
+        "health_status": "人机",
+    })["account"]
+    claude = api.save_account({
+        "account_type": "Claude",
+        "account": "ui_kernel_claude@example.com",
+        "password": "pw",
+    })["account"]
+    mailbox = api.save_account({
+        "account_type": "域名邮箱",
+        "account": "ui_kernel_mail@staff.example",
+        "password": "pw",
+    })["account"]
+
+    opened_dirs: list[Path] = []
+    monkeypatch.setattr(grr, "_open_in_explorer", lambda p: opened_dirs.append(Path(p)))
+    monkeypatch.setattr(
+        api,
+        "get_proxy_nodes",
+        lambda _arg="": {
+            "client_name": "Stub",
+            "controller_online": True,
+            "ports": [{"port": 17899, "url": "http://127.0.0.1:17899", "label": "Sidecar"}],
+            "nodes": [{"name": "US | TestNode", "region": "美国", "delay": 35}],
+            "active_node": "",
+        },
+    )
+
+    errors: list[str] = []
+    try:
+        with playwright.sync_playwright() as driver:
+            browser = driver.chromium.launch(
+                executable_path=exe,
+                headless=True,
+                args=["--disable-background-networking", "--disable-sync", "--host-resolver-rules=MAP * 127.0.0.1"],
+            )
+            context = browser.new_context(service_workers="block")
+            context.route("**/*", lambda route: route.continue_() if route.request.url.startswith("file:") else route.abort())
+            page = context.new_page()
+            page.set_default_timeout(5000)
+            page.on("pageerror", lambda err: errors.append(str(err)))
+            page.expose_function("__apiCall", lambda method, args: getattr(api, method)(*args))
+            page.add_init_script("""
+                window.confirm = () => true;
+                window.pywebview = {api: new Proxy({}, {
+                    get: (_, method) => (...args) => window.__apiCall(method, args)
+                })};
+            """)
+            page.goto((Path(__file__).parents[1] / "web" / "index.html").as_uri())
+            page.wait_for_function("state.accounts.length === 3")
+
+            # Verify Settings -> Browser pane states unified multi-kernel support for all platforms
+            page.evaluate("openSettingsModal(); switchSettingsTab('browser');")
+            playwright.expect(page.locator("#pane-browser")).to_contain_text("全平台统一")
+            page.evaluate("closeSettingsModal()")
+
+            # Open node/env modal on ChatGPT account and switch its kernel to camoufox
+            page.evaluate(f"openNodeModal({chat['id']})")
+            page.locator("#node-modal-main-content").wait_for(state="visible")
+            playwright.expect(page.locator("#node-kernel-bar")).to_be_visible()
+            playwright.expect(page.locator("#btn-node-open-profile")).to_be_visible()
+            playwright.expect(page.locator("#btn-node-clear-cache")).to_be_visible()
+            assert page.evaluate("document.getElementById('node-kernel-mode').value") == "default"
+
+            # Verify layout stays non-overlapping in both dark & light themes
+            for theme in ("dark", "light"):
+                page.evaluate(f'applyTheme("{theme}", false)')
+                bar_box = page.locator("#node-kernel-bar").bounding_box()
+                open_box = page.locator("#btn-node-open-profile").bounding_box()
+                clear_box = page.locator("#btn-node-clear-cache").bounding_box()
+                assert bar_box and open_box and clear_box
+                assert open_box["width"] > 40 and clear_box["width"] > 40
+                assert open_box["x"] + open_box["width"] <= clear_box["x"] + 2
+
+            # Switch ChatGPT kernel to camoufox -> persisted without altering health_status ("人机")
+            page.evaluate("""
+                document.getElementById('node-kernel-mode').value = 'camoufox';
+                onNodeKernelModeChange('camoufox');
+            """)
+            page.wait_for_function(
+                f"state.accounts.find(a => a.id === {chat['id']})?.fingerprint?.kernelMode === 'camoufox'"
+            )
+            persisted = api.db.get_account(chat["id"])
+            assert persisted["fingerprint"]["kernelMode"] == "camoufox"
+            assert persisted["health_status"] == "人机"
+
+            # Clicking open profile folder opens acc_{id}_camoufox!
+            page.locator("#btn-node-open-profile").click()
+            page.wait_for_timeout(150)
+            assert opened_dirs and opened_dirs[-1] == tmp_path / "data" / "browsers" / f"acc_{chat['id']}_camoufox"
+
+            # Clicking clear profile cache cleans the created camoufox folder cleanly
+            assert (tmp_path / "data" / "browsers" / f"acc_{chat['id']}_camoufox").exists()
+            page.locator("#btn-node-clear-cache").click()
+            page.wait_for_timeout(200)
+            assert not (tmp_path / "data" / "browsers" / f"acc_{chat['id']}_camoufox").exists()
+
+            # Claude & 域名邮箱 also show the unified kernel selector cleanly
+            page.evaluate(f"openNodeModal({claude['id']})")
+            page.locator("#node-modal-main-content").wait_for(state="visible")
+            playwright.expect(page.locator("#node-kernel-bar")).to_be_visible()
+            page.evaluate(f"openNodeModal({mailbox['id']})")
+            page.locator("#node-modal-main-content").wait_for(state="visible")
+            playwright.expect(page.locator("#node-kernel-bar")).to_be_visible()
 
             assert not errors
             browser.close()

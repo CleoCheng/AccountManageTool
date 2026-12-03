@@ -61,9 +61,13 @@ def test_prepare_profile_dir_and_extension(tmp_path: Path):
     assert "--proxy-bypass-list=<-loopback>;localhost;127.0.0.1;[::1]" in native_args
     assert native_args[-1] == "https://chatgpt.com/"
 
-    # Explicit legacy extension mode (pure_native=False) still builds valid inject.js & autologin.js.
+    # Unified Google PurpleShield flow: even pure_native=False stays Pure-Native (never writes fp_ext).
     profile_dir = prepare_profile_dir(data_dir, account, pure_native=False)
     ext_dir = profile_dir / "fp_ext"
+    assert not ext_dir.exists()
+
+    # The internal _build_extension_files helper (kept for legacy-cleanup test fixtures) still generates valid JS/TOTP.
+    browser_service._build_extension_files(ext_dir, fp, account)
     assert (ext_dir / "manifest.json").exists()
     assert (ext_dir / "inject.js").exists()
     assert (ext_dir / "autologin.js").exists()
@@ -95,6 +99,9 @@ def test_prepare_profile_dir_and_extension(tmp_path: Path):
     proc = subprocess.run(["node", "-e", js_runner], capture_output=True, text=True, check=True)
     assert proc.stdout.strip() == expected_code
 
+    # A subsequent prepare_profile_dir sweeps the legacy fp_ext automatically and launch args stay pure-native.
+    prepare_profile_dir(data_dir, account)
+    assert not ext_dir.exists()
     args = build_browser_launch_args(
         account,
         profile_dir,
@@ -102,7 +109,7 @@ def test_prepare_profile_dir_and_extension(tmp_path: Path):
         pure_native=False,
     )
     assert any(a.startswith("--user-data-dir=") for a in args)
-    assert any(a.startswith("--load-extension=") for a in args)
+    assert not any(a.startswith("--load-extension=") for a in args)
     assert any(a == "--proxy-server=http://127.0.0.1:7890" for a in args)
     assert args[-1] == "https://chatgpt.com/"
 
@@ -138,6 +145,8 @@ def test_domain_email_extension_exposes_credentials_and_quick_links(tmp_path: Pa
 
     profile_dir = prepare_profile_dir(data_dir, account, pure_native=False)
     assert profile_dir == data_dir / "browsers" / "acc_11"
+    assert not (profile_dir / "fp_ext").exists()
+    browser_service._build_extension_files(profile_dir / "fp_ext", fp, account)
     autologin_code = (profile_dir / "fp_ext" / "autologin.js").read_text(encoding="utf-8")
 
     assert "mailbox11@staff.example" in autologin_code
@@ -247,33 +256,24 @@ def test_domain_email_launch_args_keep_zero_cdp_but_carry_locale(tmp_path: Path)
     prefs = json.loads((profile_dir / "Default" / "Preferences").read_text(encoding="utf-8"))
     assert prefs["intl"]["accept_languages"] == "en-US,en"
     assert prefs["intl"]["selected_languages"] == "en-US,en"
-    assert prefs["spellcheck"]["dictionaries"] == ["en-US"]
+    assert "spellcheck" not in prefs
     assert prefs["webrtc"]["ip_handling_policy"] == "disable_non_proxied_udp"
 
-    # Explicit legacy extension mode keeps fp_ext syntax and Zero-CDP invariant.
+    # Even with pure_native=False, all platforms enforce unified PurpleShield pure-native args.
     legacy_profile = prepare_profile_dir(data_dir, account, pure_native=False)
+    assert not (legacy_profile / "fp_ext").exists()
     legacy_args = build_browser_launch_args(
         account,
         legacy_profile,
         exe_path="C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
         pure_native=False,
     )
-    assert f"--load-extension={(legacy_profile / 'fp_ext').resolve()}" in legacy_args
+    assert not any(a.startswith("--load-extension=") for a in legacy_args)
     assert not any(a.startswith("--remote-debugging-port=") for a in legacy_args)
-    assert "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in legacy_args
-    assert "--disable-quic" in legacy_args
-    assert (
-        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost"
-        in legacy_args
-    )
-
-    for name in ("inject.js", "autologin.js"):
-        node_check = subprocess.run(
-            ["node", "--check", str(legacy_profile / "fp_ext" / name)],
-            capture_output=True,
-            text=True,
-        )
-        assert node_check.returncode == 0, (name, node_check.stderr)
+    assert not any(a.startswith("--force-webrtc-ip-handling-policy") for a in legacy_args)
+    assert "--disable-quic" not in legacy_args
+    assert not any("--host-resolver-rules" in a for a in legacy_args)
+    assert legacy_args[-1] == "https://mail.ggb6.com/"
 
     # Without a configured proxy the flag must simply be omitted.
     account_no_proxy = {**account, "fp_config": {**fp, "proxy": ""}}
@@ -298,7 +298,7 @@ def test_non_domain_email_launch_args_keep_extension_and_cdp(tmp_path: Path):
         "fp_config": fp,
     }
 
-    # Default Pure-Native mode has zero --load-extension / zero CDP / clean proxy args.
+    # Unified PurpleShield Pure-Native mode: zero --load-extension / zero CDP / clean proxy args.
     native_profile = prepare_profile_dir(data_dir, account)
     native_args = build_browser_launch_args(
         account, native_profile, exe_path="C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
@@ -308,20 +308,22 @@ def test_non_domain_email_launch_args_keep_extension_and_cdp(tmp_path: Path):
     assert "--proxy-server=http://127.0.0.1:17899" in native_args
     assert native_args[-1] == "https://chatgpt.com/"
 
-    # Explicit legacy mode (pure_native=False) keeps extension & hardening flags.
+    # Passing pure_native=False / enable_cdp=True still stays unified Pure-Native (same as Google).
     profile_dir = prepare_profile_dir(data_dir, account, pure_native=False)
+    assert not (profile_dir / "fp_ext").exists()
     args = build_browser_launch_args(
         account,
         profile_dir,
         exe_path="C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
         pure_native=False,
+        enable_cdp=True,
     )
-    assert any(a.startswith("--load-extension=") for a in args)
+    assert not any(a.startswith("--load-extension=") for a in args)
     assert not any(a.startswith("--remote-debugging-port=") for a in args)
     assert "--remote-allow-origins=*" not in args
     assert "--proxy-server=http://127.0.0.1:17899" in args
-    assert args.count("--force-webrtc-ip-handling-policy=disable_non_proxied_udp") == 1
-    assert "--disable-quic" in args
+    assert not any(a.startswith("--force-webrtc-ip-handling-policy") for a in args)
+    assert "--disable-quic" not in args
     assert args[-1] == "https://chatgpt.com/"
 
 
@@ -329,6 +331,8 @@ def test_launch_isolated_browser_skips_cdp_injector_for_domain_email(tmp_path: P
     calls: list[tuple] = []
     popen_kwargs: list[dict] = []
 
+    monkeypatch.delenv("LANG", raising=False)
+    monkeypatch.delenv("LC_ALL", raising=False)
     monkeypatch.setattr(browser_service, "find_chromium_executable", lambda: "C:\\fake\\chrome.exe")
     # Never let the test spawn a real sidecar kernel.
     monkeypatch.setattr(
@@ -364,8 +368,8 @@ def test_launch_isolated_browser_skips_cdp_injector_for_domain_email(tmp_path: P
     assert [c[0] for c in calls] == ["popen"]
     launch_env = popen_kwargs[-1]["env"]
     assert launch_env["TZ"] == "America/Los_Angeles"
-    assert launch_env["LANG"] == "en_US.UTF-8"
-    assert launch_env["LC_ALL"] == "en_US.UTF-8"
+    assert "LANG" not in launch_env
+    assert "LC_ALL" not in launch_env
 
     calls.clear()
     popen_kwargs.clear()
@@ -377,34 +381,15 @@ def test_launch_isolated_browser_skips_cdp_injector_for_domain_email(tmp_path: P
     assert [c[0] for c in calls] == ["popen"]
     assert not (tmp_path / "data" / "browsers" / "acc_16" / "fp_ext").exists()
 
-    # Explicit legacy mode (pure_native=False) builds autologin.js & supports enable_cdp=True.
-    legacy_res = browser_service.launch_isolated_browser(tmp_path / "data", chatgpt_account, pure_native=False)
+    # Even when pure_native=False / enable_cdp=True is passed, ChatGPT stays Pure-Native (same as Google).
+    legacy_res = browser_service.launch_isolated_browser(
+        tmp_path / "data", chatgpt_account, pure_native=False, enable_cdp=True
+    )
     assert legacy_res["ok"] is True
-    assert legacy_res["pure_native"] is False
-    autologin_code = (tmp_path / "data" / "browsers" / "acc_16" / "fp_ext" / "autologin.js").read_text(
-        encoding="utf-8"
-    )
-    assert "launchToken" in autologin_code
-    assert "finishAutoLoginRound" in autologin_code
-    assert "claimAutoStep" in autologin_code
-    assert "⊟ 最小" in autologin_code
-
-    args_cdp = build_browser_launch_args(
-        chatgpt_account,
-        tmp_path / "data" / "browsers" / "acc_16",
-        exe_path="C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-        pure_native=False,
-        enable_cdp=True,
-    )
-    assert any(a.startswith("--remote-debugging-port=") for a in args_cdp)
-    assert "--remote-allow-origins=*" in args_cdp
-    assert "展开" in autologin_code
-    assert "top: 0px; left: 0px; right: 0px; width: 100%" in autologin_code
-    assert "floating" in autologin_code and "docked" in autologin_code
-    assert "syncPageTopOffset" in autologin_code
-    assert "📌 吸顶" in autologin_code
-    assert "Alt+K" in autologin_code
-    assert "setNativeInputValue(target, out)" in autologin_code
+    assert legacy_res["pure_native"] is True
+    assert legacy_res["zero_cdp"] is True
+    assert not (tmp_path / "data" / "browsers" / "acc_16" / "fp_ext").exists()
+    assert not any(a.startswith("--remote-debugging-port=") for a in calls[-1][1][0])
 
 
 def test_launch_isolated_browser_applies_switched_node_proxy_url(tmp_path: Path, monkeypatch):
@@ -548,6 +533,8 @@ def test_extension_roundcube_login_script(tmp_path: Path):
     }
 
     profile_dir = prepare_profile_dir(data_dir, account, pure_native=False)
+    assert not (profile_dir / "fp_ext").exists()
+    browser_service._build_extension_files(profile_dir / "fp_ext", fp, account)
     autologin_code = (profile_dir / "fp_ext" / "autologin.js").read_text(encoding="utf-8")
 
     # Roundcube login form automation
@@ -744,8 +731,12 @@ def test_prepare_profile_dir_for_claude_writes_preferences_and_spoofing_scripts(
     prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
     assert prefs["intl"]["accept_languages"] == "en-US,en"
     assert prefs["intl"]["selected_languages"] == "en-US,en"
-    assert prefs["spellcheck"]["dictionaries"] == ["en-US"]
+    assert "spellcheck" not in prefs
+    assert prefs["webrtc"]["ip_handling_policy"] == "disable_non_proxied_udp"
+    assert not (profile_dir / "fp_ext").exists()
 
+    # Legacy extension builder helper remains syntactically valid for cleanup fixtures.
+    browser_service._build_extension_files(profile_dir / "fp_ext", account["fp_config"], account)
     inject_code = (profile_dir / "fp_ext" / "inject.js").read_text(encoding="utf-8")
     assert '"timeZone": "America/Los_Angeles"' in inject_code
     assert '"locale": "en-US"' in inject_code
@@ -786,7 +777,8 @@ def test_inject_js_timezone_spoof_handles_dst_and_language(tmp_path: Path):
     account = _claude_account(
         proxy="http://127.0.0.1:17899", proxy_node="US | MiyaIP-2 HY2"
     )
-    profile_dir = prepare_profile_dir(tmp_path / "data", account, pure_native=False)
+    profile_dir = prepare_profile_dir(tmp_path / "data", account)
+    browser_service._build_extension_files(profile_dir / "fp_ext", account["fp_config"], account)
     inject_path = profile_dir / "fp_ext" / "inject.js"
 
     runner = f"""
@@ -831,7 +823,8 @@ def test_inject_js_stealth_native_tostring_and_zero_own_props(tmp_path: Path):
 
     # --- manifest: inject.js must never run inside captcha frames ---
     claude = _claude_account(proxy="http://127.0.0.1:17899", proxy_node="US | MiyaIP-2 HY2")
-    claude_profile = prepare_profile_dir(data_dir, claude, pure_native=False)
+    claude_profile = prepare_profile_dir(data_dir, claude)
+    browser_service._build_extension_files(claude_profile / "fp_ext", claude["fp_config"], claude)
     manifest = json.loads(
         (claude_profile / "fp_ext" / "manifest.json").read_text(encoding="utf-8")
     )
@@ -857,7 +850,8 @@ def test_inject_js_stealth_native_tostring_and_zero_own_props(tmp_path: Path):
             41, "mailbox41@staff.example", proxy_node="US | MiyaIP-2 HY2"
         ),
     }
-    domain_profile = prepare_profile_dir(data_dir, domain, pure_native=False)
+    domain_profile = prepare_profile_dir(data_dir, domain)
+    browser_service._build_extension_files(domain_profile / "fp_ext", domain["fp_config"], domain)
 
     runner_template = r"""
     const fs = require('fs');
@@ -1112,6 +1106,8 @@ def test_launch_isolated_browser_claude_sets_tz_and_lang_env(tmp_path: Path, mon
                 ],
             }
 
+    monkeypatch.delenv("LANG", raising=False)
+    monkeypatch.delenv("LC_ALL", raising=False)
     monkeypatch.setattr(browser_service, "find_chromium_executable", lambda: "C:\\fake\\chrome.exe")
     monkeypatch.setattr(
         browser_service.subprocess,
@@ -1130,7 +1126,8 @@ def test_launch_isolated_browser_claude_sets_tz_and_lang_env(tmp_path: Path, mon
     assert popen_kwargs
     env = popen_kwargs[0]["env"]
     assert env["TZ"] == "America/Los_Angeles"
-    assert env["LANG"] == "en_US.UTF-8"
+    assert "LANG" not in env
+    assert "LC_ALL" not in env
     assert popen_kwargs[0]["cwd"]
     assert popen_kwargs[0]["close_fds"] is True
 
@@ -1244,7 +1241,26 @@ def test_pure_native_and_target_url_and_reset_rejected_session(tmp_path: Path):
     assert args[-1] == custom_url
     assert not any(a.startswith("--load-extension=") for a in args)
     assert not any(a.startswith("--remote-debugging-port=") for a in args)
-    assert "--proxy-bypass-list=<-loopback>;localhost;127.0.0.1;[::1]" in args
+    # Google proxy is disabled by default even if fp_config stores a legacy proxy.
+    assert not any(a.startswith("--proxy-server=") for a in args)
+    assert "--proxy-bypass-list=<-loopback>;localhost;127.0.0.1;[::1]" not in args
+
+    # Enabling Google proxy manually honors fp_config.proxy + loopback bypass.
+    args_proxy_on = browser_service.build_browser_launch_args(
+        {
+            "id": 101,
+            "account_type": "Google",
+            "account": "native_test@gmail.com",
+            "fp_config": {"proxy": "http://127.0.0.1:7890"},
+        },
+        profile_dir,
+        exe_path="C:\\fake\\chrome.exe",
+        target_url=custom_url,
+        pure_native=True,
+        settings={"google_proxy_enabled": True},
+    )
+    assert "--proxy-server=http://127.0.0.1:7890" in args_proxy_on
+    assert "--proxy-bypass-list=<-loopback>;localhost;127.0.0.1;[::1]" in args_proxy_on
 
 
 def test_google_launch_reuses_profile_and_removes_only_generated_extension(tmp_path, monkeypatch):
@@ -1810,6 +1826,7 @@ def _stub_launch(monkeypatch):
 
 
 def test_inpage_edge_prefers_edge_and_runs_zero_cdp_native_extension(tmp_path: Path, monkeypatch):
+    """Legacy inpage_edge settings now unify all platforms to Google's Pure-Native Chrome flow."""
     fake_edge = tmp_path / "msedge.exe"
     fake_chrome = tmp_path / "chrome.exe"
     fake_edge.write_bytes(b"")
@@ -1827,25 +1844,24 @@ def test_inpage_edge_prefers_edge_and_runs_zero_cdp_native_extension(tmp_path: P
     settings = {"browser_engine_mode": "inpage_edge", "preferred_browser": "auto"}
 
     exe, err = browser_service.resolve_browser_executable(settings)
-    assert exe == str(fake_edge) and err == ""
+    assert exe == str(fake_chrome) and err == ""
 
-    # Non-Google platforms keep the Edge-first in-page engine.
+    # ChatGPT now runs the exact same PurpleShield pure-native Chrome flow as Google.
     chatgpt = {"id": 301, "account_type": "ChatGPT", "account": "edge_chat@example.test"}
     result = browser_service.launch_isolated_browser(
         tmp_path / "data", chatgpt, settings=settings
     )
     assert result["ok"] is True
-    assert result["pure_native"] is False
-    assert result["inpage_toolbar"] is True
-    assert result["browser_engine_mode"] == "inpage_edge"
-    assert result["engine"] == "Edge"
+    assert result["pure_native"] is True
+    assert result["inpage_toolbar"] is False
+    assert result["browser_engine_mode"] == "pure_native"
+    assert result["engine"] == "Chrome"
     assert result["zero_cdp"] is True
-    assert result["manual_login"] is False
-    # The in-page toolbar extension is generated for non-Google accounts.
-    assert (Path(result["profile_dir"]) / "fp_ext" / "autologin.js").exists()
+    assert result["manual_login"] is True
+    assert not (Path(result["profile_dir"]) / "fp_ext").exists()
     assert cdp_calls == []
     args = launched[-1]
-    assert any(a.startswith("--load-extension=") for a in args)
+    assert not any(a.startswith("--load-extension=") for a in args)
     assert not any(a.startswith("--remote-debugging-port=") for a in args)
 
 
@@ -1933,7 +1949,7 @@ def test_google_launch_env_sets_only_tz(tmp_path: Path, monkeypatch):
     assert "LANG" not in google_env
     assert "LC_ALL" not in google_env
 
-    # Non-Google platforms keep the locale env vars.
+    # All platforms now mirror Google's clean stock browser env (only TZ, never LANG/LC_ALL).
     chatgpt = {
         "id": 403,
         "account_type": "ChatGPT",
@@ -1945,8 +1961,8 @@ def test_google_launch_env_sets_only_tz(tmp_path: Path, monkeypatch):
     assert browser_service.launch_isolated_browser(tmp_path / "data", chatgpt)["ok"] is True
     chat_env = popen_kwargs[-1]["env"]
     assert chat_env["TZ"] == "America/Los_Angeles"
-    assert chat_env["LANG"] == "en_US.UTF-8"
-    assert chat_env["LC_ALL"] == "en_US.UTF-8"
+    assert "LANG" not in chat_env
+    assert "LC_ALL" not in chat_env
 
 
 def test_purge_legacy_google_profiles_and_reset_session_preserves_cookies(tmp_path: Path):
@@ -1972,6 +1988,7 @@ def test_purge_legacy_google_profiles_and_reset_session_preserves_cookies(tmp_pa
     shield.mkdir()
     (shield / "manifest.json").write_text("{}", encoding="utf-8")
     (g_profile / "DevToolsActivePort").write_text("9222\n/devtools", encoding="utf-8")
+    (c_profile / "DevToolsActivePort").write_text("9223\n/devtools", encoding="utf-8")
 
     prefs_path = g_profile / "Default" / "Preferences"
     prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
@@ -1995,8 +2012,14 @@ def test_purge_legacy_google_profiles_and_reset_session_preserves_cookies(tmp_pa
     finally:
         conn.close()
 
+    c_net = c_profile / "Default" / "Network"
+    c_net.mkdir(parents=True, exist_ok=True)
+    c_cookies = c_net / "Cookies"
+    c_cookies.write_bytes(b"synthetic-chatgpt-cookies")
+
+    # Unified startup sweep cleans legacy extensions across ALL account platforms while preserving cookies.
     result = browser_service.purge_legacy_google_profiles(data_dir, [google, chatgpt])
-    assert result == {"scanned": 1, "cleaned": 1, "skipped": 0}
+    assert result == {"scanned": 2, "cleaned": 2, "skipped": 0}
     assert not (g_profile / "fp_ext").exists()
     assert not shield.exists()
     assert not (g_profile / "DevToolsActivePort").exists()
@@ -2004,10 +2027,11 @@ def test_purge_legacy_google_profiles_and_reset_session_preserves_cookies(tmp_pa
     assert "legacyfp" not in cleaned_prefs["extensions"]["settings"]
     assert "legacyshield" not in cleaned_prefs["extensions"]["settings"]
     assert "keepme" in cleaned_prefs["extensions"]["settings"]
-    # Logged-in (SID) cookies are never touched.
+    # Logged-in (SID) cookies & non-Google cookies are never touched.
     assert cookies_db.exists()
-    # ChatGPT keeps its in-page toolbar extension.
-    assert (c_profile / "fp_ext" / "autologin.js").exists()
+    assert not (c_profile / "fp_ext").exists()
+    assert not (c_profile / "DevToolsActivePort").exists()
+    assert c_cookies.read_bytes() == b"synthetic-chatgpt-cookies"
 
     # Without an explicit account list nothing is swept (never touch non-Google).
     assert browser_service.purge_legacy_google_profiles(data_dir) == {
@@ -2124,6 +2148,7 @@ def test_google_already_running_skips_url_unless_override_specified(tmp_path: Pa
 def test_inpage_edge_falls_back_to_chrome_with_silent_cdp_but_domain_email_stays_zero_cdp(
     tmp_path: Path, monkeypatch
 ):
+    """Legacy inpage_edge settings unify all platforms to Pure-Native Zero-CDP Chrome."""
     fake_chrome = tmp_path / "chrome.exe"
     fake_chrome.write_bytes(b"")
     monkeypatch.delenv("KEYVAULT_BROWSER_PATH", raising=False)
@@ -2145,20 +2170,21 @@ def test_inpage_edge_falls_back_to_chrome_with_silent_cdp_but_domain_email_stays
     result = browser_service.launch_isolated_browser(tmp_path / "data", chatgpt, settings=settings)
     assert result["ok"] is True
     assert result["engine"] == "Chrome"
-    assert result["inpage_toolbar"] is True
-    assert result["zero_cdp"] is False
-    assert len(cdp_calls) == 1
-    assert any(a.startswith("--remote-debugging-port=") for a in launched[-1])
+    assert result["pure_native"] is True
+    assert result["inpage_toolbar"] is False
+    assert result["zero_cdp"] is True
+    assert cdp_calls == []
+    assert not any(a.startswith("--remote-debugging-port=") for a in launched[-1])
 
-    # Explicitly forcing Chrome has the same silent-CDP fallback.
+    # Explicitly forcing Chrome also keeps Pure-Native Zero-CDP.
     launched.clear()
     cdp_calls.clear()
     forced = {**settings, "preferred_browser": "chrome"}
     forced_res = browser_service.launch_isolated_browser(tmp_path / "data", chatgpt, settings=forced)
-    assert forced_res["ok"] is True and forced_res["zero_cdp"] is False
-    assert len(cdp_calls) == 1
+    assert forced_res["ok"] is True and forced_res["zero_cdp"] is True
+    assert cdp_calls == []
 
-    # ``域名邮箱`` always stays Zero-CDP even on the silent-CDP engine path.
+    # ``域名邮箱`` stays Zero-CDP Pure-Native as well.
     launched.clear()
     cdp_calls.clear()
     domain = {
@@ -2170,12 +2196,14 @@ def test_inpage_edge_falls_back_to_chrome_with_silent_cdp_but_domain_email_stays
     }
     domain_res = browser_service.launch_isolated_browser(tmp_path / "data", domain, settings=settings)
     assert domain_res["ok"] is True
+    assert domain_res["pure_native"] is True
     assert domain_res["zero_cdp"] is True
     assert cdp_calls == []
     assert not any(a.startswith("--remote-debugging-port=") for a in launched[-1])
 
 
 def test_inpage_chrome_cdp_uses_chrome_and_silent_cdp(tmp_path: Path, monkeypatch):
+    """Legacy inpage_chrome_cdp settings unify all platforms to Pure-Native Zero-CDP Chrome."""
     fake_chrome = tmp_path / "chrome.exe"
     fake_edge = tmp_path / "msedge.exe"
     fake_chrome.write_bytes(b"")
@@ -2203,14 +2231,13 @@ def test_inpage_chrome_cdp_uses_chrome_and_silent_cdp(tmp_path: Path, monkeypatc
     }
     result = browser_service.launch_isolated_browser(tmp_path / "data", chatgpt_cdp, settings=settings)
     assert result["ok"] is True
-    assert result["pure_native"] is False
-    assert result["inpage_toolbar"] is True
-    assert result["browser_engine_mode"] == "inpage_chrome_cdp"
+    assert result["pure_native"] is True
+    assert result["inpage_toolbar"] is False
+    assert result["browser_engine_mode"] == "pure_native"
     assert result["engine"] == "Chrome"
-    assert result["zero_cdp"] is False
-    assert len(cdp_calls) == 1
-    port_arg = next(a for a in launched[-1] if a.startswith("--remote-debugging-port="))
-    assert cdp_calls[0][0] == (int(port_arg.split("=", 1)[1]), Path(result["profile_dir"]))
+    assert result["zero_cdp"] is True
+    assert cdp_calls == []
+    assert not any(a.startswith("--remote-debugging-port=") for a in launched[-1])
 
     launched.clear()
     cdp_calls.clear()
@@ -2223,8 +2250,9 @@ def test_inpage_chrome_cdp_uses_chrome_and_silent_cdp(tmp_path: Path, monkeypatc
     }
     domain_res = browser_service.launch_isolated_browser(tmp_path / "data", domain, settings=settings)
     assert domain_res["zero_cdp"] is True
-    assert domain_res["inpage_toolbar"] is True
-    assert (Path(domain_res["profile_dir"]) / "fp_ext" / "autologin.js").exists()
+    assert domain_res["pure_native"] is True
+    assert domain_res["inpage_toolbar"] is False
+    assert not (Path(domain_res["profile_dir"]) / "fp_ext").exists()
     assert cdp_calls == []
     assert not any(a.startswith("--remote-debugging-port=") for a in launched[-1])
 
@@ -2246,10 +2274,10 @@ def test_inpage_launch_args_carry_window_bounds_and_shared_debug_port(tmp_path: 
     )
     assert "--window-position=10,20" in args
     assert "--window-size=1280,800" in args
-    assert "--remote-debugging-port=34567" in args
+    # Unified Pure-Native mode never attaches remote debugging ports.
+    assert not any(a.startswith("--remote-debugging-port=") for a in args)
+    assert not any(a.startswith("--load-extension=") for a in args)
     assert args[-1] == "https://chatgpt.com/"
-    # Explicit debug_port wins over the per-account port derivation.
-    assert not any(a.startswith("--remote-debugging-port=") and not a.endswith("34567") for a in args)
 
 
 def test_pure_native_mode_keeps_zero_extension_and_zero_cdp(tmp_path: Path, monkeypatch):
@@ -2328,6 +2356,7 @@ def test_explicit_pure_native_oauth_override_stays_zero_injection(tmp_path: Path
 
 
 def test_legacy_ext_alias_stays_backward_compatible(tmp_path: Path, monkeypatch):
+    """Legacy legacy_ext settings are cleanly upgraded to unified Pure-Native Zero-CDP mode."""
     fake_chrome = tmp_path / "chrome.exe"
     fake_chrome.write_bytes(b"")
     monkeypatch.delenv("KEYVAULT_BROWSER_PATH", raising=False)
@@ -2341,7 +2370,6 @@ def test_legacy_ext_alias_stays_backward_compatible(tmp_path: Path, monkeypatch)
     launched, cdp_calls = _stub_launch(monkeypatch)
 
     account = {"id": 308, "account_type": "ChatGPT", "account": "legacy_chat@example.test"}
-    # legacy_ext behaves like non-pure-native and honors explicit enable_cdp.
     result = browser_service.launch_isolated_browser(
         tmp_path / "data",
         account,
@@ -2349,21 +2377,13 @@ def test_legacy_ext_alias_stays_backward_compatible(tmp_path: Path, monkeypatch)
         settings={"browser_engine_mode": "legacy_ext"},
     )
     assert result["ok"] is True
-    assert result["pure_native"] is False
-    assert result["inpage_toolbar"] is True
-    assert result["browser_engine_mode"] == "legacy_ext"
-    assert result["zero_cdp"] is False
-    assert len(cdp_calls) == 1
-    assert any(a.startswith("--remote-debugging-port=") for a in launched[-1])
-
-    # Without an explicit enable_cdp the legacy alias keeps Zero-CDP.
-    launched.clear()
-    cdp_calls.clear()
-    quiet = browser_service.launch_isolated_browser(
-        tmp_path / "data", account, settings={"browser_engine_mode": "legacy_ext"}
-    )
-    assert quiet["ok"] is True and quiet["zero_cdp"] is True and cdp_calls == []
-    assert any(a.startswith("--load-extension=") for a in launched[-1])
+    assert result["pure_native"] is True
+    assert result["inpage_toolbar"] is False
+    assert result["browser_engine_mode"] == "pure_native"
+    assert result["zero_cdp"] is True
+    assert cdp_calls == []
+    assert not any(a.startswith("--remote-debugging-port=") for a in launched[-1])
+    assert not any(a.startswith("--load-extension=") for a in launched[-1])
 
 
 def test_wal_session_cookie_preserved_and_corrupt_manifest_recovered(tmp_path: Path, monkeypatch):
@@ -2547,3 +2567,264 @@ def test_claude_explicit_bound_node_failure_never_falls_back_to_stale_port(
     res2 = browser_service.launch_isolated_browser(tmp_path / "data", claude_stale)
     assert res2["ok"] is False
     assert launched == []
+
+
+def test_all_account_types_use_unified_google_multi_kernel_engines(tmp_path: Path, monkeypatch):
+    """Every account type (ChatGPT, Claude, 域名邮箱, WorkBuddy, Qcoder, custom) uses the exact
+    same multi-kernel engine pipeline (Chrome, Edge, Fingerprint-Chromium, Camoufox) as Google,
+    while preserving per-platform proxy routing, Claude proxy guard, and Google-only QR helper."""
+    import src.maintenance_service as ms
+
+    data_dir = tmp_path / "data"
+    fake_chrome = tmp_path / "chrome.exe"
+    fake_edge = tmp_path / "msedge.exe"
+    fake_fp = data_dir / "kernels" / "fp-chromium" / "chrome.exe"
+    fake_camo = data_dir / "kernels" / "camoufox" / "camoufox.exe"
+    for p in (fake_chrome, fake_edge, fake_fp, fake_camo):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"")
+
+    popen_calls: list[tuple[list[str], dict]] = []
+
+    class _Proc:
+        def __init__(self, pid: int):
+            self.pid = pid
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired("browser", timeout)
+
+    def _fake_popen(cmd, **kw):
+        popen_calls.append(([str(c) for c in cmd], dict(kw.get("env") or {})))
+        return _Proc(71000 + len(popen_calls))
+
+    monkeypatch.delenv("KEYVAULT_BROWSER_PATH", raising=False)
+    monkeypatch.delenv("LANG", raising=False)
+    monkeypatch.delenv("LC_ALL", raising=False)
+    monkeypatch.setattr(browser_service, "detect_chrome_path", lambda: str(fake_chrome))
+    monkeypatch.setattr(browser_service, "detect_edge_path", lambda: str(fake_edge))
+    monkeypatch.setattr(browser_service, "find_chromium_executable", lambda: str(fake_chrome))
+    monkeypatch.setattr(browser_service, "_is_local_port_open", lambda port, timeout=0.08: True)
+    monkeypatch.setattr(
+        browser_service,
+        "activate_proxy_node",
+        lambda *a, **kw: {"ok": True, "switched": True, "proxy_url": "http://127.0.0.1:17905", "node": "US | TestNode"},
+    )
+    monkeypatch.setattr(browser_service.subprocess, "Popen", _fake_popen)
+    # Return the real production key ``chromium_proxy`` (not legacy ``chromium_arg``) to verify auth relay fix!
+    monkeypatch.setattr(
+        ms,
+        "resolve_proxy_for_chromium_and_urllib",
+        lambda raw: {"chromium_proxy": "http://127.0.0.1:18888", "urllib_proxy": raw, "uses_relay": True}
+        if ":user:" in raw
+        else {"chromium_proxy": raw, "urllib_proxy": raw, "uses_relay": False},
+    )
+
+    platforms = [
+        ("ChatGPT", "https://chatgpt.com/"),
+        ("Claude", "https://claude.ai/"),
+        ("域名邮箱", "https://mail.ggb6.com/"),
+        ("WorkBuddy", "https://www.workbuddy.ai/"),
+        ("Qcoder", "https://chatgpt.com/"),
+        ("CustomAI", "https://chatgpt.com/"),
+    ]
+
+    try:
+        for idx, (acct_type, expected_url) in enumerate(platforms, start=800):
+            base_fp = generate_fingerprint_config(
+                idx,
+                f"user{idx}@example.test",
+                proxy="http://127.0.0.1:17905",
+                proxy_node="US | TestNode",
+            )
+            acc = {
+                "id": idx,
+                "account_type": acct_type,
+                "account": f"user{idx}@example.test",
+                "fp_config": base_fp,
+            }
+
+            # 1. Global Fingerprint-Chromium kernel works for every platform (and never loads Google QR helper!)
+            popen_calls.clear()
+            res_fp = browser_service.launch_isolated_browser(
+                data_dir,
+                acc,
+                settings={"preferred_browser": "fp_chromium", "enable_google_qr_sms_helper": True},
+            )
+            assert res_fp["ok"] is True, (acct_type, res_fp)
+            assert res_fp["engine"] == "fp_chromium"
+            assert res_fp["kernel_engine"] == "fp_chromium"
+            assert res_fp["pure_native"] is True and res_fp["zero_cdp"] is True
+            cmd_fp, env_fp = popen_calls[-1]
+            assert Path(cmd_fp[0]) == fake_fp
+            assert any(a.startswith("--fingerprint=") for a in cmd_fp)
+            assert "--fingerprint-platform=windows" in cmd_fp
+            assert "--timezone=America/Los_Angeles" in cmd_fp
+            assert "--proxy-server=http://127.0.0.1:17905" in cmd_fp
+            assert not any(a.startswith("--load-extension=") for a in cmd_fp)
+            assert cmd_fp[-1] == expected_url
+            assert env_fp["TZ"] == "America/Los_Angeles"
+            assert "LANG" not in env_fp and "LC_ALL" not in env_fp
+
+            # 2. Global Camoufox kernel works for every platform with synced timezone & proxy user.js!
+            popen_calls.clear()
+            res_cam = browser_service.launch_isolated_browser(
+                data_dir,
+                acc,
+                settings={"preferred_browser": "camoufox"},
+            )
+            assert res_cam["ok"] is True, (acct_type, res_cam)
+            assert res_cam["engine"] == "camoufox"
+            assert res_cam["kernel_engine"] == "camoufox"
+            cam_dir = data_dir / "browsers" / f"acc_{idx}_camoufox"
+            assert Path(res_cam["profile_dir"]) == cam_dir
+            cmd_cam, env_cam = popen_calls[-1]
+            assert Path(cmd_cam[0]) == fake_camo
+            assert "--profile" in cmd_cam and str(cam_dir) in cmd_cam
+            assert cmd_cam[-1] == expected_url
+            assert "CAMOU_CONFIG_1" in env_cam
+            cam_cfg = json.loads(env_cam["CAMOU_CONFIG_1"])
+            assert cam_cfg["timezone"] == "America/Los_Angeles"
+            user_js = (cam_dir / "user.js").read_text(encoding="utf-8")
+            assert 'user_pref("network.proxy.type", 1);' in user_js
+            assert 'user_pref("network.proxy.http", "127.0.0.1");' in user_js
+            assert 'user_pref("network.proxy.http_port", 17905);' in user_js
+
+            # 3. Global Edge pure-native kernel works for every platform
+            popen_calls.clear()
+            res_edge = browser_service.launch_isolated_browser(
+                data_dir,
+                acc,
+                settings={"preferred_browser": "edge"},
+            )
+            assert res_edge["ok"] is True
+            assert res_edge["engine"] == "Edge"
+            assert Path(popen_calls[-1][0][0]) == fake_edge
+
+        # 4. Verify 4-part authenticated proxy relay works on Camoufox via ``chromium_proxy`` key!
+        auth_acc = {
+            "id": 850,
+            "account_type": "ChatGPT",
+            "account": "auth_camo@example.test",
+            "fp_config": generate_fingerprint_config(
+                850, "auth_camo@example.test", proxy="38.12.34.56:8800:user:pass"
+            ),
+        }
+        res_auth = browser_service.launch_isolated_browser(
+            data_dir, auth_acc, settings={"preferred_browser": "camoufox"}
+        )
+        assert res_auth["ok"] is True
+        auth_user_js = (data_dir / "browsers" / "acc_850_camoufox" / "user.js").read_text(encoding="utf-8")
+        assert 'user_pref("network.proxy.http", "127.0.0.1");' in auth_user_js
+        assert 'user_pref("network.proxy.http_port", 18888);' in auth_user_js
+    finally:
+        for aid in list(range(800, 810)) + [850]:
+            browser_service._LAUNCHED_PIDS.pop(aid, None)
+
+
+def test_camoufox_slot_protection_proxy_mismatch_and_non_google_already_running_skip_url(
+    tmp_path: Path, monkeypatch
+):
+    """Camoufox running profiles are detected by sidecar slot protection and proxy-mismatch guard,
+    and already-running Chromium profiles skip duplicate start URLs across all account types."""
+    data_dir = tmp_path / "data"
+    fake_chrome = tmp_path / "chrome.exe"
+    fake_camo = data_dir / "kernels" / "camoufox" / "camoufox.exe"
+    fake_chrome.write_bytes(b"")
+    fake_camo.parent.mkdir(parents=True, exist_ok=True)
+    fake_camo.write_bytes(b"")
+
+    slot_port = ["http://127.0.0.1:17901"]
+    launched: list[list[str]] = []
+
+    class _Proc:
+        pid = 72001
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired("browser", timeout)
+
+    monkeypatch.delenv("KEYVAULT_BROWSER_PATH", raising=False)
+    monkeypatch.setattr(browser_service, "detect_chrome_path", lambda: str(fake_chrome))
+    monkeypatch.setattr(browser_service, "find_chromium_executable", lambda: str(fake_chrome))
+    monkeypatch.setattr(
+        browser_service,
+        "activate_proxy_node",
+        lambda *a, **kw: {"ok": True, "switched": True, "proxy_url": slot_port[0], "node": "US | SlotNode"},
+    )
+    monkeypatch.setattr(browser_service.subprocess, "Popen", lambda cmd, **kw: launched.append(list(cmd)) or _Proc())
+
+    chat_cam = {
+        "id": 901,
+        "account_type": "ChatGPT",
+        "account": "cam_slot@example.test",
+        "fp_config": generate_fingerprint_config(901, "cam_slot@example.test", proxy_node="US | SlotNode"),
+    }
+    try:
+        res1 = browser_service.launch_isolated_browser(
+            data_dir, chat_cam, settings={"preferred_browser": "camoufox"}
+        )
+        assert res1["ok"] is True
+        cam_dir = data_dir / "browsers" / "acc_901_camoufox"
+        (cam_dir / "parent.lock").write_text("lock", encoding="utf-8")
+        monkeypatch.setattr(browser_service, "_is_windows_file_locked", lambda p: True)
+
+        # Running Camoufox profile is included in _list_running_profile_account_ids (slot eviction guard!)
+        running_ids = browser_service._list_running_profile_account_ids(data_dir)
+        assert 901 in running_ids
+
+        # Proxy mismatch guard blocks relaunching running Camoufox on a changed slot port
+        slot_port[0] = "http://127.0.0.1:17909"
+        launched.clear()
+        mismatch = browser_service.launch_isolated_browser(
+            data_dir, chat_cam, settings={"preferred_browser": "camoufox"}
+        )
+        assert mismatch["ok"] is False
+        assert mismatch.get("proxy_mismatch_running") is True
+        assert launched == []
+
+        # reset_rejected_login_session also refuses when Camoufox profile is actively locked
+        blocked_reset = browser_service.reset_rejected_login_session(data_dir, 901)
+        assert blocked_reset["ok"] is False
+        assert "运行中" in blocked_reset["error"]
+
+        # Platform-specific bookmarks include tailored links for 域名邮箱 & WorkBuddy
+        wb_dir = browser_service.prepare_profile_dir(
+            data_dir, {"id": 903, "account_type": "WorkBuddy", "account": "wb903@example.test"}
+        )
+        wb_bm = json.loads((wb_dir / "Default" / "Bookmarks").read_text(encoding="utf-8"))
+        wb_urls = {n["url"] for n in wb_bm["roots"]["bookmark_bar"]["children"][0]["children"]}
+        assert "https://www.workbuddy.ai/" in wb_urls
+        assert "https://github.com/" in wb_urls
+
+        dm_dir = browser_service.prepare_profile_dir(
+            data_dir, {"id": 904, "account_type": "域名邮箱", "account": "dm904@staff.example"}
+        )
+        dm_bm = json.loads((dm_dir / "Default" / "Bookmarks").read_text(encoding="utf-8"))
+        dm_urls = {n["url"] for n in dm_bm["roots"]["bookmark_bar"]["children"][0]["children"]}
+        assert "https://mail.ggb6.com/" in dm_urls
+        assert "https://www.workbuddy.ai/" in dm_urls
+
+        # Non-Google already-running Chromium profile skips duplicate start URL (same as Google!)
+        chat_chr = {
+            "id": 902,
+            "account_type": "ChatGPT",
+            "account": "running_chat@example.test",
+            "fp_config": generate_fingerprint_config(902, "running_chat@example.test"),
+        }
+        pdir = browser_service.prepare_profile_dir(data_dir, chat_chr)
+        (pdir / "SingletonLock").touch()
+        launched.clear()
+        res_running = browser_service.launch_isolated_browser(data_dir, chat_chr)
+        assert res_running["ok"] is True
+        assert not any(a.startswith(("http://", "https://")) for a in launched[-1])
+        assert "about:blank" not in launched[-1]
+
+        # Explicit target_url IS still passed when requested
+        launched.clear()
+        res_explicit = browser_service.launch_isolated_browser(
+            data_dir, chat_chr, target_url="https://chatgpt.com/gpts"
+        )
+        assert res_explicit["ok"] is True
+        assert launched[-1][-1] == "https://chatgpt.com/gpts"
+    finally:
+        browser_service._LAUNCHED_PIDS.pop(901, None)
+        browser_service._LAUNCHED_PIDS.pop(902, None)

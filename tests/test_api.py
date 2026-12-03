@@ -1021,12 +1021,21 @@ def test_api_startup_purges_only_google_legacy_extensions_and_keeps_cookies(tmp_
     finally:
         conn.close()
 
-    # A fresh AccountApi startup sweep cleans Google leftovers only.
+    # A fresh AccountApi startup sweep cleans legacy extension leftovers across
+    # ALL account types (unified Google PurpleShield architecture) while preserving cookies.
+    chat_net = chat_profile / "Default" / "Network"
+    chat_net.mkdir(parents=True, exist_ok=True)
+    chat_cookies = chat_net / "Cookies"
+    chat_cookies.write_bytes(b"chatgpt-session-cookies")
+    (chat_profile / "DevToolsActivePort").write_text("9223\n/devtools", encoding="utf-8")
+
     AccountApi(data_dir=data_dir)
     assert not (google_profile / "fp_ext").exists()
     assert not (google_profile / "DevToolsActivePort").exists()
     assert cookies_db.exists()
-    assert (chat_profile / "fp_ext" / "autologin.js").exists()
+    assert not (chat_profile / "fp_ext").exists()
+    assert not (chat_profile / "DevToolsActivePort").exists()
+    assert chat_cookies.read_bytes() == b"chatgpt-session-cookies"
 
 
 def test_google_risk_status_and_warming_reset_clear_automation_markers_only(tmp_path: Path):
@@ -1046,17 +1055,19 @@ def test_google_risk_status_and_warming_reset_clear_automation_markers_only(tmp_
         assert api.set_health_status(google["id"], status)["ok"] is True
         assert api.set_health_status(chatgpt["id"], status)["ok"] is True
         assert not (google_profile / "DevToolsActivePort").exists()
-        # Non-Google accounts keep their session markers untouched.
-        assert (chat_profile / "DevToolsActivePort").exists()
+        # All platforms now share the unified Google session marker cleanup without touching cookies.
+        assert not (chat_profile / "DevToolsActivePort").exists()
         assert (google_profile / "Default" / "Cookies").exists()
+        assert (chat_profile / "Default" / "Cookies").exists()
 
     (google_profile / "DevToolsActivePort").write_text("9222\n/devtools", encoding="utf-8")
     (chat_profile / "DevToolsActivePort").write_text("9222\n/devtools", encoding="utf-8")
     assert api.reset_warming_time(google["id"], scan_qr_mode=True)["ok"] is True
     assert api.reset_warming_time(chatgpt["id"], scan_qr_mode=True)["ok"] is True
     assert not (google_profile / "DevToolsActivePort").exists()
-    assert (chat_profile / "DevToolsActivePort").exists()
+    assert not (chat_profile / "DevToolsActivePort").exists()
     assert (google_profile / "Default" / "Cookies").exists()
+    assert (chat_profile / "Default" / "Cookies").exists()
 
 
 def test_handle_dispatched_url_routes_auth_and_forwards_non_auth(tmp_path: Path, monkeypatch):
@@ -1427,3 +1438,104 @@ def test_probe_proxy_geo_falls_back_to_ip_api_when_primary_endpoints_fail(monkey
     assert geo["country_code"] == "JP"
     assert geo["timezone"] == "Asia/Tokyo"
     assert geo["proxy_offset_hours"] == 9.0
+
+
+def test_api_unified_kernel_mode_engine_override_camoufox_hud_and_fp_sync(tmp_path: Path, monkeypatch):
+    import subprocess
+    import src.browser_service as bs
+
+    data_dir = tmp_path / "data"
+    fake_chrome = tmp_path / "chrome.exe"
+    fake_chrome.write_bytes(b"")
+    fake_fp = data_dir / "kernels" / "fp-chromium" / "chrome.exe"
+    fake_fp.parent.mkdir(parents=True, exist_ok=True)
+    fake_fp.write_bytes(b"")
+    fake_camo = data_dir / "kernels" / "camoufox" / "camoufox.exe"
+    fake_camo.parent.mkdir(parents=True, exist_ok=True)
+    fake_camo.write_bytes(b"")
+
+    class _FakeProc:
+        pid = 61234
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired("browser", timeout)
+
+    launched_cmds: list[list[str]] = []
+    monkeypatch.setattr(bs, "detect_chrome_path", lambda: str(fake_chrome))
+    monkeypatch.setattr(bs, "find_chromium_executable", lambda: str(fake_chrome))
+    monkeypatch.setattr(bs, "activate_proxy_node", lambda *a, **kw: {"ok": True, "switched": False})
+    monkeypatch.setattr(bs.subprocess, "Popen", lambda cmd, **kw: launched_cmds.append(list(cmd)) or _FakeProc())
+
+    api = AccountApi(data_dir=data_dir)
+    try:
+        chat = api.save_account({
+            "account_type": "ChatGPT",
+            "account": "kernel_chat@example.com",
+            "password": "Secret#123",
+            "health_status": "人机",
+            "custom_fields": {"openai_plan": "plus"},
+        })["account"]
+        mailbox = api.save_account({
+            "account_type": "域名邮箱",
+            "account": "kernel_mail@staff.example",
+            "password": "Mail#123",
+        })["account"]
+        sold = api.save_account({
+            "account_type": "Claude",
+            "account": "sold_claude@example.com",
+            "password": "Sold#123",
+            "health_status": "已售出",
+        })["account"]
+
+        # 1. set_account_kernel_mode updates ONLY fingerprint.kernelMode without clobbering status/custom_fields
+        res_mode = api.set_account_kernel_mode(chat["id"], "fp_chromium")
+        assert res_mode["ok"] is True
+        updated_chat = res_mode["account"]
+        assert updated_chat["fingerprint"]["kernelMode"] == "fp_chromium"
+        assert updated_chat["health_status"] == "人机"
+        assert updated_chat["password"] == "Secret#123"
+        assert updated_chat["custom_fields"]["openai_plan"] == "plus"
+
+        # Invalid kernel mode rejected cleanly
+        assert api.set_account_kernel_mode(chat["id"], "invalid_kernel")["ok"] is False
+
+        # 2. Launching ChatGPT honors per-account fp_chromium kernel
+        launch_fp = api.launch_browser(chat["id"])
+        assert launch_fp["ok"] is True
+        assert launch_fp["engine"] == "fp_chromium"
+        assert launch_fp["kernel_engine"] == "fp_chromium"
+        assert Path(launched_cmds[-1][0]) == fake_fp
+        assert any(a.startswith("--fingerprint=") for a in launched_cmds[-1])
+
+        # 3. engine_override="chrome" genuinely overrides per-account kernelMode="fp_chromium"
+        launch_ovr = api.launch_browser(chat["id"], engine_override="chrome")
+        assert launch_ovr["ok"] is True
+        assert launch_ovr["engine"] == "Chrome"
+        assert Path(launched_cmds[-1][0]) == fake_chrome
+        assert not any(a.startswith("--fingerprint=") for a in launched_cmds[-1])
+
+        # 4. Switching to Camoufox routes show_login_tools to acc_{id}_camoufox and detects active domain email
+        assert api.set_account_kernel_mode(chat["id"], "camoufox")["ok"] is True
+        shown: list[tuple[int, Path]] = []
+        api._show_login_tools = lambda aid, pdir, **kw: shown.append((aid, Path(pdir)))
+        hud_res = api.show_login_tools(chat["id"])
+        assert hud_res["ok"] is True
+        assert shown[-1] == (chat["id"], data_dir / "browsers" / f"acc_{chat['id']}_camoufox")
+
+        # Sold account cannot attach floating login tools
+        assert api.show_login_tools(sold["id"])["ok"] is False
+
+        # Active domain email recognizes Camoufox profile directory
+        assert api._is_active_domain_email(mailbox) is False
+        (data_dir / "browsers" / f"acc_{mailbox['id']}_camoufox").mkdir(parents=True, exist_ok=True)
+        assert api._is_active_domain_email(mailbox) is True
+
+        # 5. regenerate_fingerprint updates BOTH fp_config AND fingerprint_json while preserving kernelMode
+        before_seed = api.db.get_account(chat["id"])["fingerprint"]["seed"]
+        regen = api.regenerate_fingerprint(chat["id"])
+        assert regen["ok"] is True
+        assert regen["account"]["fingerprint"]["kernelMode"] == "camoufox"
+        assert regen["account"]["fingerprint"]["seed"] != before_seed
+    finally:
+        bs._LAUNCHED_PIDS.pop(chat["id"], None)
+        api._shutdown()

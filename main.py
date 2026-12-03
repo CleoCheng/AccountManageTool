@@ -1,5 +1,6 @@
 import ctypes
 from ctypes import wintypes
+import mimetypes
 import shutil
 import sys
 import threading
@@ -39,10 +40,18 @@ def install_no_cache_http_adapter() -> None:
 
     ``pywebview.http.BottleServer`` sets ``Cache-Control`` before calling
     ``bottle.static_file()``, which returns a new ``HTTPResponse`` without
-    those headers. Wrapping ``ThreadedAdapter`` strips validators and forces
-    no-cache headers on every static response.
+    those headers. Wrapping ``ThreadedAdapter`` strips validators, normalizes
+    ES module ``.js``/``.mjs`` MIME types (Windows Registry can map ``.js`` to
+    ``text/plain``), and forces no-cache headers on every static response.
     """
     import webview.http as webview_http
+
+    mimetypes.add_type("application/javascript", ".js")
+    mimetypes.add_type("application/javascript", ".mjs")
+    mimetypes.add_type("text/css", ".css")
+    mimetypes.add_type("application/json", ".json")
+    mimetypes.add_type("image/svg+xml", ".svg")
+    mimetypes.add_type("application/wasm", ".wasm")
 
     base_adapter = getattr(webview_http, "ThreadedAdapter", None)
     if base_adapter is None or getattr(base_adapter, "_kv_no_cache", False):
@@ -55,13 +64,17 @@ def install_no_cache_http_adapter() -> None:
             def _no_cache_handler(environ, start_response):
                 environ.pop("HTTP_IF_MODIFIED_SINCE", None)
                 environ.pop("HTTP_IF_NONE_MATCH", None)
+                path_info = str(environ.get("PATH_INFO") or "").lower()
 
                 def _wrapped_start_response(status, headers, exc_info=None):
-                    filtered = [
-                        (k, v)
-                        for k, v in headers
-                        if k.lower() not in ("cache-control", "pragma", "expires", "etag", "last-modified")
-                    ]
+                    filtered = []
+                    for k, v in headers:
+                        kl = k.lower()
+                        if kl in ("cache-control", "pragma", "expires", "etag", "last-modified"):
+                            continue
+                        if kl == "content-type" and path_info.endswith((".js", ".mjs")) and "text/plain" in str(v).lower():
+                            v = "application/javascript; charset=utf-8"
+                        filtered.append((k, v))
                     filtered.extend([
                         ("Cache-Control", "no-cache, no-store, must-revalidate"),
                         ("Pragma", "no-cache"),
@@ -169,6 +182,51 @@ def make_async_webview_notifier(
     return notify
 
 
+def make_google_backend_event_emitter(window, *, is_closing: Callable[[], bool] | None = None):
+    """Push JSON backend events (accountUpdated, gcpSyncCompleted, oauthAutoStatus, regionAutoStatus)
+    off the caller's thread so WinForms STA/EdgeChrome semaphores never deadlock.
+    """
+    import json as _json
+    import queue as _queue
+
+    closing = is_closing or (lambda: False)
+    q: _queue.Queue[tuple[str, object] | None] = _queue.Queue(maxsize=256)
+
+    def _worker() -> None:
+        while not closing():
+            try:
+                item = q.get(timeout=0.5)
+            except _queue.Empty:
+                continue
+            if item is None or closing():
+                return
+            ev_name, payload = item
+            try:
+                encoded = _json.dumps(
+                    {"eventName": ev_name, "data": payload},
+                    ensure_ascii=False,
+                    default=str,
+                )
+                window.evaluate_js(
+                    f"window.__kvDispatchGoogleEvent && window.__kvDispatchGoogleEvent({encoded})"
+                )
+            except Exception:
+                if not closing():
+                    log_exception("webview.google_event")
+
+    threading.Thread(target=_worker, name="kv-google-events", daemon=True).start()
+
+    def emit(event_name: str, data: object) -> None:
+        if closing():
+            return
+        try:
+            q.put_nowait((event_name, data))
+        except _queue.Full:
+            pass
+
+    return emit
+
+
 def main() -> None:
     startup_url = extract_url_from_args(sys.argv[1:])
     if startup_url and try_forward_to_running_instance(startup_url):
@@ -220,6 +278,19 @@ def main() -> None:
         )
 
         on_hud_account_updated = make_async_webview_notifier(window, is_closing=closing_event.is_set)
+        api._on_google_backend_event = make_google_backend_event_emitter(
+            window, is_closing=closing_event.is_set
+        )
+
+        def _warmup_gcp_monitor():
+            while not closing_event.wait(4.0):
+                try:
+                    auto_enabled = bool(api.db.get_app_settings_dto().get("autoCheckGcpOnWarmup"))
+                    api.gcp.check_warmup_browser_transitions(auto_enabled)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_warmup_gcp_monitor, name="kv-gcp-warmup-mon", daemon=True).start()
 
         def _install_winforms_handlers():
             try:

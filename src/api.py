@@ -10,8 +10,11 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from src.browser_service import (
     _call_supported,
+    _camoufox_profile_has_active_lock,
     _is_sidecar_port_url,
+    _list_running_profile_account_ids,
     _profile_has_active_lock,
+    is_profile_running,
     launch_isolated_browser,
     purge_legacy_google_profiles,
     reset_rejected_login_session,
@@ -25,6 +28,14 @@ from src.db_service import (
     normalize_gmail_address,
 )
 from src.github_mail import fetch_latest_mail_code
+from src.google_browser_kernels import (
+    get_camoufox_profile_directory,
+    is_effective_proxy_enabled_for_account,
+    resolve_effective_engine,
+)
+from src.google_gcp_service import GoogleGcpCoordinator
+from src.google_qr_sms_extension import get_extension_directory
+from src.google_rpc_router import detect_all_browser_paths, dispatch_google_rpc
 from src.maintenance_service import (
     GCP_APPEAL_CHANNELS,
     OAuthLoopbackManager,
@@ -73,9 +84,12 @@ DEFAULT_SETTINGS = {
     "browser_engine_mode": "pure_native",
     "preferred_browser": "auto",
     "custom_browser_path": "",
+    "camoufox_path": "",
     "default_browser_lang": "match_region",
     "url_interception_enabled": False,
     "auto_probe_geo_on_launch": True,
+    "enable_google_qr_sms_helper": False,
+    "google_proxy_enabled": False,
 }
 
 
@@ -95,6 +109,11 @@ class AccountApi:
         else:
             self.base_dir = Path(__file__).resolve().parent.parent
         self.db = DatabaseService(self.data_dir / "accounts.db")
+        self.db.data_dir = self.data_dir
+        self.db.detect_browser_paths_cb = lambda custom="", camo="": detect_all_browser_paths(
+            self.data_dir, custom, camo
+        )
+        self.db.get_qr_helper_dir_cb = lambda: str(get_extension_directory(self.data_dir))
         self._workbuddy = WorkBuddyQueue(self.db, self.data_dir)
         self._oauth = OAuthLoopbackManager(on_success_callback=self._on_oauth_success)
         self.settings_path = self.data_dir / "settings.json"
@@ -104,12 +123,24 @@ class AccountApi:
         self._show_login_tools = None
         self._login_tools_panel = None
         self._on_account_updated_ui = None
+        self._on_google_backend_event = None
+        self.gcp = GoogleGcpCoordinator(self.db, on_event=self._emit_google_event)
+        self.db.is_profile_running_cb = lambda acc_id: is_profile_running(self.data_dir, int(acc_id))
+        self.db.profile_dir_exists_cb = (
+            lambda acc_id: (self.data_dir / "browsers" / f"acc_{int(acc_id)}").is_dir()
+            or get_camoufox_profile_directory(self.data_dir, int(acc_id)).is_dir()
+        )
+        self.db.is_gcp_inspecting_cb = self.gcp.is_inspecting
+        self.db.get_inspecting_account_ids_cb = self.gcp.get_inspecting_account_ids
+        self.db.check_warmup_transitions_cb = self.gcp.check_warmup_browser_transitions
+        self.db.notify_account_updated_cb = lambda acc_dto: self._emit_google_event("accountUpdated", acc_dto)
+        self._sync_settings_to_db(settings)
         self.auto_sync_result: dict | None = None
-        # Startup sweep: purge stale in-page extension leftovers for Google
-        # profiles only (other platforms keep their toolbar extension).
+        # Startup sweep: purge stale in-page extension leftovers across all
+        # account types (unified PurpleShield pure-native browser architecture).
         try:
-            google_accs = self.db.list_accounts(account_type="Google")
-            purge_legacy_google_profiles(self.data_dir, google_accs)
+            all_accs = self.db.list_accounts()
+            purge_legacy_google_profiles(self.data_dir, all_accs)
         except Exception:
             pass
         if auto_sync_account_data:
@@ -172,10 +203,15 @@ class AccountApi:
                 elif k == "preferred_browser":
                     merged[k] = (
                         v
-                        if v in ("auto", "chrome", "edge", "custom")
+                        if v in ("auto", "chrome", "edge", "camoufox", "fp_chromium", "builtin_fp", "custom")
                         else DEFAULT_SETTINGS["preferred_browser"]
                     )
-                elif k in ("url_interception_enabled", "auto_probe_geo_on_launch"):
+                elif k in (
+                    "url_interception_enabled",
+                    "auto_probe_geo_on_launch",
+                    "enable_google_qr_sms_helper",
+                    "google_proxy_enabled",
+                ):
                     merged[k] = bool(v)
                 else:
                     merged[k] = v
@@ -222,10 +258,63 @@ class AccountApi:
             except Exception:
                 return self._sanitize_settings(None)
 
+    def _emit_google_event(self, event_name: str, data) -> None:
+        cb = getattr(self, "_on_google_backend_event", None)
+        if callable(cb):
+            try:
+                cb(event_name, data)
+            except Exception:
+                pass
+
+    def _sync_settings_to_db(self, clean: dict) -> None:
+        try:
+            cur = self.db.get_app_settings_dto()
+            self.db.save_preferences_dto(
+                int(clean.get("totp_offset_seconds") or 0),
+                str(cur.get("defaultExportTemplate") or "{email}----{password}----{twoFaSecret}"),
+                bool(cur.get("smartTotpCopy", True)),
+                bool(cur.get("maskSensitiveFields", True)),
+                bool(cur.get("maskEmailAccount", False)),
+            )
+            self.db.save_browser_and_oauth_settings_dto(
+                str(clean.get("preferred_browser") or "auto"),
+                str(clean.get("custom_browser_path") or ""),
+                str(clean.get("default_start_url") or "https://myaccount.google.com/"),
+                str(clean.get("default_browser_lang") or "match_region"),
+                str(cur.get("oauthClientId") or ""),
+                str(cur.get("oauthClientSecret") or ""),
+                str(cur.get("oauthScopes") or "openid email profile"),
+                bool(cur.get("autoCheckGcpOnWarmup", False)),
+                camoufox_path=str(clean.get("camoufox_path") or ""),
+                enable_google_qr_sms_helper=bool(clean.get("enable_google_qr_sms_helper", False)),
+                google_proxy_enabled=bool(clean.get("google_proxy_enabled", False)),
+                auto_probe_geo_on_launch=bool(clean.get("auto_probe_geo_on_launch", True)),
+            )
+            self.db.set_url_interception_user_preference(
+                bool(clean.get("url_interception_enabled", False))
+            )
+        except Exception:
+            pass
+
+    def google_rpc(self, action: str, params: dict | None = None) -> dict:
+        """Unified RPC bridge called by both KeyVault settings & the Google Workbench iframe."""
+        try:
+            result = dispatch_google_rpc(self, str(action or ""), params)
+            return {"ok": True, "result": result}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     def _notify_hud_account(self, account: dict | None) -> None:
         if account and self._login_tools_panel is not None:
             try:
                 self._login_tools_panel.notify_account_updated(account)
+            except Exception:
+                pass
+        if account and isinstance(account, dict) and account.get("id"):
+            try:
+                dto = self.db.get_account_dto(int(account["id"]))
+                if dto:
+                    self._emit_google_event("accountUpdated", dto)
             except Exception:
                 pass
 
@@ -412,9 +501,9 @@ class AccountApi:
             return {"ok": False, "error": str(exc)}
         if not updated:
             return {"ok": False, "error": "账号不存在"}
-        # Risk/challenge statuses leave automation markers behind; clear them for
-        # Google accounts without ever touching cookies (MainForm.RpcRouter.cs:931-944).
-        if updated.get("account_type") == "Google" and health_status in ("人机", "短信", "验证", "封号"):
+        # Risk/challenge statuses may leave stale automation markers behind;
+        # clear them across all account types without ever touching cookies.
+        if health_status in ("人机", "短信", "验证", "封号"):
             try:
                 reset_rejected_login_session(
                     self.data_dir, int(account_id), clear_unauth_cookies=False
@@ -459,14 +548,30 @@ class AccountApi:
     def update_attribute_bindings(self, attr_id: int, bound_platforms) -> dict:
         return self.db.update_attribute_bindings(int(attr_id), bound_platforms)
 
+    def _resolve_active_profile_dir(self, account: dict) -> Path:
+        acc_id = int(account["id"])
+        chromium_dir = self.data_dir / "browsers" / f"acc_{acc_id}"
+        cam_dir = get_camoufox_profile_directory(self.data_dir, acc_id)
+        if _camoufox_profile_has_active_lock(cam_dir):
+            return cam_dir
+        if chromium_dir.exists() and _profile_has_active_lock(chromium_dir):
+            return chromium_dir
+        settings = self._ensure_settings()
+        eff_engine = resolve_effective_engine(account, settings, account.get("fingerprint"))
+        if eff_engine == "camoufox":
+            return cam_dir
+        return chromium_dir
+
     def show_login_tools(self, account_id: int) -> dict:
         if self._show_login_tools is None:
             return {"ok": False, "error": "悬浮登录工具不可用，可在 KeyVault 主窗口复制。"}
         account = self.db.get_account(int(account_id))
         if not account:
             return {"ok": False, "error": "该账号无法使用悬浮登录工具。"}
+        if account.get("health_status") == "已售出":
+            return {"ok": False, "error": "该账号已售出，已禁止贴到浏览器以避免误触风控"}
         try:
-            self._show_login_tools(account["id"], self.data_dir / "browsers" / f"acc_{account['id']}")
+            self._show_login_tools(account["id"], self._resolve_active_profile_dir(account))
         except RuntimeError as exc:
             return {"ok": False, "error": str(exc)}
         except Exception:
@@ -478,8 +583,12 @@ class AccountApi:
         account_id: int,
         target_url: str = "",
         pure_native: bool | None = None,
+        *,
+        force_external_legacy: bool = False,
+        engine_override: str = "",
+        force_restart_profile: bool = False,
     ) -> dict:
-        """Launch the account profile natively, accepting the legacy mode argument for older clients."""
+        """Launch the account profile natively using the unified multi-kernel PurpleShield flow."""
         import src.browser_service as bs
 
         account = self.db.get_account(int(account_id))
@@ -494,6 +603,8 @@ class AccountApi:
                 account = self.db.get_account(int(account_id)) or account
 
         settings = self._ensure_settings()
+        if engine_override:
+            settings = {**settings, "preferred_browser": str(engine_override)}
         launch_fn = bs.launch_isolated_browser
         kwargs: dict = {}
         if target_url:
@@ -504,6 +615,12 @@ class AccountApi:
                 kwargs["settings"] = settings
             if "pure_native" in params:
                 kwargs["pure_native"] = True
+            if "force_external_legacy" in params:
+                kwargs["force_external_legacy"] = bool(force_external_legacy)
+            if engine_override and "override_engine" in params:
+                kwargs["override_engine"] = str(engine_override)
+            if force_restart_profile and "force_restart_profile" in params:
+                kwargs["force_restart_profile"] = True
         except (TypeError, ValueError):
             pass
 
@@ -519,6 +636,12 @@ class AccountApi:
             updated = self.db.record_browser_launch(int(account_id))
             if updated:
                 result["account"] = updated
+                try:
+                    dto = self.db.get_account_dto(int(account_id))
+                    if dto:
+                        self._emit_google_event("accountUpdated", dto)
+                except Exception:
+                    pass
             if (
                 result.get("profile_dir")
                 and self._show_login_tools
@@ -531,6 +654,7 @@ class AccountApi:
                         Path(result["profile_dir"]),
                         launching=True,
                         runtime_proxy=str(result.get("runtime_proxy") or ""),
+                        pid=int(result.get("pid") or 0),
                     )
                 except Exception:
                     pass
@@ -566,6 +690,8 @@ class AccountApi:
         if bool(str(fp_cfg.get("proxy_node") or "").strip()):
             return True
         if (self.data_dir / "browsers" / f"acc_{acc_id}").exists():
+            return True
+        if get_camoufox_profile_directory(self.data_dir, acc_id).exists():
             return True
         if str(cf.get("wb_reg_status") or "").strip() == "进行中":
             return True
@@ -624,6 +750,17 @@ class AccountApi:
         updated = self.db.regenerate_fingerprint(int(account_id), salt=str(time.time()))
         if not updated:
             return {"ok": False, "error": "账号不存在"}
+        self._notify_hud_account(updated)
+        return {"ok": True, "account": updated}
+
+    def set_account_kernel_mode(self, account_id: int, kernel_mode: str) -> dict:
+        try:
+            updated = self.db.set_account_kernel_mode(int(account_id), kernel_mode)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        if not updated:
+            return {"ok": False, "error": "账号不存在"}
+        self._notify_hud_account(updated)
         return {"ok": True, "account": updated}
 
     def batch_import(
@@ -787,7 +924,7 @@ class AccountApi:
         text = self.db.export_accounts_text(account_type=account_type)
         return {"text": text}
 
-    def save_settings(self, new_settings: dict) -> dict:
+    def save_settings(self, new_settings: dict, _sync_to_db: bool = True) -> dict:
         with self._settings_lock:
             current = self._ensure_settings()
             if isinstance(new_settings, dict):
@@ -795,6 +932,8 @@ class AccountApi:
             clean = self._sanitize_settings(current)
             self.db.totp_offset_seconds = int(clean.get("totp_offset_seconds") or 0)
             self._write_settings_atomic(clean)
+            if _sync_to_db:
+                self._sync_settings_to_db(clean)
             return clean
 
     # --- Maintenance, Security, Warming, Backups, RT/OAuth & Appeal APIs ---
@@ -821,11 +960,7 @@ class AccountApi:
             return {"ok": False, "error": str(exc)}
         if not updated:
             return {"ok": False, "error": "账号不存在"}
-        if self._login_tools_panel is not None:
-            try:
-                self._login_tools_panel.notify_account_updated(updated)
-            except Exception:
-                pass
+        self._notify_hud_account(updated)
         return {"ok": True, "account": updated}
 
     def generate_strong_password(self, length: int = 16) -> dict:
@@ -857,13 +992,12 @@ class AccountApi:
         )
         if not updated:
             return {"ok": False, "error": "账号不存在"}
-        if updated.get("account_type") == "Google":
-            try:
-                reset_rejected_login_session(
-                    self.data_dir, int(account_id), clear_unauth_cookies=False
-                )
-            except Exception:
-                pass
+        try:
+            reset_rejected_login_session(
+                self.data_dir, int(account_id), clear_unauth_cookies=False
+            )
+        except Exception:
+            pass
         self._notify_hud_account(updated)
         return {"ok": True, "account": updated}
 
@@ -1073,23 +1207,25 @@ class AccountApi:
             return {"ok": False, "error": "请选择一个 Google 账号"}
         if acc.get("health_status") == "已售出":
             return {"ok": False, "error": "该账号已售出，已禁止启动浏览器或执行 OAuth 授权以避免误触风控"}
-        runtime_proxy, proxy_err, _ = self._resolve_account_runtime_proxy(acc)
-        if proxy_err and (acc.get("fp_config") or {}).get("proxy_node"):
-            return {"ok": False, "error": proxy_err}
-        proxy = runtime_proxy or str((acc.get("fp_config") or {}).get("proxy") or "").strip()
         settings = self._ensure_settings()
+        proxy = ""
+        if is_effective_proxy_enabled_for_account(acc, settings):
+            runtime_proxy, proxy_err, _ = self._resolve_account_runtime_proxy(acc)
+            if proxy_err and (acc.get("fp_config") or {}).get("proxy_node"):
+                return {"ok": False, "error": proxy_err}
+            proxy = runtime_proxy or str((acc.get("fp_config") or {}).get("proxy") or "").strip()
         env_cfg = resolve_browser_env_config(
+            acc.get("fp_config") or {},
             acc,
-            default_lang=settings.get("default_browser_lang", "match_region"),
+            settings=settings,
         )
-        profile_dir = self.data_dir / "browsers" / f"acc_{int(account_id)}"
         sess = self._oauth.start_session(
             account_id=int(account_id),
             login_hint=acc.get("account", ""),
             proxy_url=proxy,
-            hl=env_cfg.get("lang") or "zh-CN",
+            hl=env_cfg.get("locale") or "zh-CN",
             preempt=True,
-            is_profile_alive=(lambda: _profile_has_active_lock(profile_dir)) if launch_isolated else None,
+            is_profile_alive=(lambda: is_profile_running(self.data_dir, int(account_id))) if launch_isolated else None,
         )
         if launch_isolated and sess.get("ok"):
             launch_res = self.launch_browser(
@@ -1133,6 +1269,7 @@ class AccountApi:
         proxy = str(fp.get("proxy") or "").strip()
         proxy_node = str(fp.get("proxy_node") or "").strip()
         if proxy_node:
+            active_ids = _list_running_profile_account_ids(self.data_dir)
             sw = _call_supported(
                 activate_proxy_node,
                 acc.get("account_type", "ChatGPT"),
@@ -1140,6 +1277,7 @@ class AccountApi:
                 proxy_node,
                 isolate_slot=True,
                 account_id=int(acc["id"]),
+                active_account_ids=active_ids,
             )
             if not isinstance(sw, dict) or not sw.get("ok"):
                 err = (

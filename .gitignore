@@ -29,4 +29,8 @@ Antigravity 申诉.txt
 
 # Local reference archive & Windows shortcut
 AccountManagement.zip
+AccountManagement_*.zip
 *.lnk
+frontend_google/node_modules/
+*.tsbuildinfo
+data/kernels/

@@ -10,6 +10,14 @@ import json
 import sqlite3
 from pathlib import Path
 from src.browser_service import generate_fingerprint_config
+from src.crypto_service import CryptoService
+from src.fingerprint_service import ensure_or_generate_fingerprint, serialize_fingerprint
+from src.google_db_mixin import (
+    CREDENTIAL_HISTORY_MIGRATIONS,
+    GOOGLE_ACCOUNT_MIGRATIONS,
+    GoogleDbMixin,
+    normalize_gmail_address as _normalize_gmail,
+)
 from src.parser import normalize_date_str
 from src.totp_service import (
     normalize_secret,
@@ -341,11 +349,13 @@ def compute_usage_info(purchase_date: str, deactivated_date: str, today_str: str
     }
 
 
-class DatabaseService:
+class DatabaseService(GoogleDbMixin):
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.data_dir = self.db_path.parent
         self.totp_offset_seconds = 0
+        self.crypto = CryptoService()
         self._write_lock = threading.RLock()
         self._init_db()
 
@@ -407,10 +417,20 @@ class DatabaseService:
                 "deactivated_date": "ALTER TABLE accounts ADD COLUMN deactivated_date TEXT DEFAULT ''",
                 "fp_config_json": "ALTER TABLE accounts ADD COLUMN fp_config_json TEXT DEFAULT ''",
                 "custom_fields_json": "ALTER TABLE accounts ADD COLUMN custom_fields_json TEXT DEFAULT '{}'",
+                **GOOGLE_ACCOUNT_MIGRATIONS,
             }
             for col_name, ddl in migrations.items():
                 if col_name not in existing_cols:
                     conn.execute(ddl)
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS app_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                """
+            )
 
             # Ensure any null or empty fields have valid defaults
             conn.execute("UPDATE accounts SET custom_fields_json = '{}' WHERE custom_fields_json IS NULL OR custom_fields_json = ''")
@@ -501,6 +521,12 @@ class DatabaseService:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_cred_hist_account ON credential_history(account_id, id DESC);"
             )
+            hist_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(credential_history);").fetchall()
+            }
+            for hcol, hddl in CREDENTIAL_HISTORY_MIGRATIONS.items():
+                if hcol not in hist_cols:
+                    conn.execute(hddl)
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS account_change_history (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -545,20 +571,33 @@ class DatabaseService:
                     )
             cnt_row = conn.execute("SELECT COUNT(1) AS cnt FROM accounts").fetchone()
             has_rows = bool(cnt_row and cnt_row["cnt"] > 0)
+            self._init_crypto_and_meta(conn)
+            self._run_google_261130_backfill(conn)
+            try:
+                self.totp_offset_seconds = int(self._get_meta(conn, "totp_offset_seconds", "0") or 0)
+            except (TypeError, ValueError):
+                self.totp_offset_seconds = 0
         if has_rows:
             self.create_rolling_backup(reason="startup", max_keep=15, min_interval_minutes=30)
 
     def _enrich_row(self, row: sqlite3.Row, offset_seconds: int | None = None) -> dict:
         item = dict(row)
         eff_offset = self.totp_offset_seconds if offset_seconds is None else int(offset_seconds or 0)
+        item["password"] = self._decrypt_val(item.get("password"))
+        item["recovery_password"] = self._decrypt_val(item.get("recovery_password"))
+        item["backup_codes"] = self._decrypt_val(item.get("backup_codes"))
+        item["rt_json"] = self._decrypt_val(item.get("rt_json"))
+        item["rt_token"] = self._decrypt_val(item.get("rt_token"))
+        item["openai_access_token"] = self._decrypt_val(item.get("openai_access_token"))
+        item["openai_api_key"] = self._decrypt_val(item.get("openai_api_key"))
         item["health_status"] = (item.get("health_status") or "可用").strip()
         item["antigravity_tier"] = _normalize_antigravity_tier(item.get("antigravity_tier"))
 
         item["device_tag"] = (item.get("device_tag") or "主机").strip()
         item["password_modified"] = int(item.get("password_modified") or 0)
         item["twofa_modified"] = int(item.get("twofa_modified") or 0)
-        item["secret_key"] = normalize_secret(item.get("secret_key") or "")
-        item["initial_secret_key"] = normalize_secret(item.get("initial_secret_key") or "")
+        item["secret_key"] = normalize_secret(self._decrypt_val(item.get("secret_key") or ""))
+        item["initial_secret_key"] = normalize_secret(self._decrypt_val(item.get("initial_secret_key") or ""))
         item["purchase_date"] = item.get("purchase_date") or ""
         item["deactivated_date"] = item.get("deactivated_date") or ""
         item["masked_account"] = mask_email(item["account"])
@@ -581,7 +620,7 @@ class DatabaseService:
         )
         item["sec_recovery_modified"] = 1 if cf.get("sec_recovery_modified") else 0
         item["sec_devices_cleared"] = 1 if cf.get("sec_devices_cleared") else 0
-        item["recovery_password"] = str(cf.get("recovery_password") or "")
+        item["recovery_password"] = item.get("recovery_password") or str(cf.get("recovery_password") or "")
         item["masked_recovery_password"] = mask_password(item["recovery_password"]) if item["recovery_password"] else ""
         item["security"] = compute_security_info(
             item["password_modified"], item["twofa_modified"], cf, item["recovery_email"]
@@ -630,6 +669,16 @@ class DatabaseService:
             if fp_cfg.get(key) is None:
                 fp_cfg[key] = ""
         item["fp_config"] = fp_cfg
+        fp_dto = ensure_or_generate_fingerprint(
+            {
+                "id": item["id"],
+                "email": item["account"],
+                "region": item.get("reg_region") or "",
+                "browserLang": item.get("browser_lang") or fp_cfg.get("browser_lang") or "",
+                "fingerprintJson": item.get("fingerprint_json") or "",
+            }
+        )
+        item["fingerprint"] = fp_dto
         return item
 
     def list_accounts(
@@ -809,6 +858,10 @@ class DatabaseService:
         if validate_totp and fields[0] == "Google":
             _validate_changed_totp(fields[8])
         proxy = (data.get("proxy") or "").strip()
+        stored_fields = list(fields)
+        stored_fields[5] = self._encrypt_if_protected(conn, fields[5])
+        stored_fields[8] = self._encrypt_if_protected(conn, fields[8])
+        stored_fields[9] = self._encrypt_if_protected(conn, fields[9])
         cur = conn.execute(
             """
             INSERT INTO accounts (
@@ -817,7 +870,7 @@ class DatabaseService:
                 purchase_date, deactivated_date, reg_year, reg_region, note, custom_fields_json
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            fields,
+            stored_fields,
         )
         new_id = cur.lastrowid
         fp = generate_fingerprint_config(
@@ -1017,6 +1070,10 @@ class DatabaseService:
             new_rpwd=str(cf_dict.get("recovery_password") or ""),
             reason=str(data.get("_history_reason") or "update"),
         )
+        stored_fields = list(fields)
+        stored_fields[5] = self._encrypt_if_protected(conn, fields[5])
+        stored_fields[8] = self._encrypt_if_protected(conn, fields[8])
+        stored_fields[9] = self._encrypt_if_protected(conn, fields[9])
         conn.execute(
             """
             UPDATE accounts SET
@@ -1041,7 +1098,7 @@ class DatabaseService:
                 updated_at = CURRENT_TIMESTAMP
             WHERE id = ?
             """,
-            (*fields, json.dumps(fp_cfg, ensure_ascii=False), account_id),
+            (*stored_fields, json.dumps(fp_cfg, ensure_ascii=False), account_id),
         )
         updated = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
         self._record_account_changes(conn, existing, updated)
@@ -1305,13 +1362,45 @@ class DatabaseService:
             locale=str(old_fp.get("locale") or ""),
             accept_languages=str(old_fp.get("accept_languages") or ""),
         )
+        fresh_fp_dto = ensure_or_generate_fingerprint(
+            {
+                "id": account_id,
+                "email": existing["account"],
+                "region": existing.get("reg_region") or "",
+                "browserLang": existing.get("browser_lang") or old_fp.get("browser_lang") or "",
+                "fingerprintJson": existing.get("fingerprint_json") or "",
+            },
+            force_regenerate=True,
+        )
         with self._connect() as conn:
             conn.execute(
-                "UPDATE accounts SET fp_config_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                (json.dumps(new_fp, ensure_ascii=False), account_id),
+                "UPDATE accounts SET fp_config_json = ?, fingerprint_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (json.dumps(new_fp, ensure_ascii=False), serialize_fingerprint(fresh_fp_dto), account_id),
             )
             row = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
         return self._enrich_row(row) if row else None
+
+    def set_account_kernel_mode(self, account_id: int, kernel_mode: str) -> dict | None:
+        raw_mode = str(kernel_mode or "default").strip().lower()
+        if raw_mode in ("", "auto", "default"):
+            norm_mode = "default"
+        elif raw_mode in ("camoufox", "fp_chromium", "chrome", "edge"):
+            norm_mode = raw_mode
+        else:
+            raise ValueError(f"不支持的浏览器内核选项: {kernel_mode}")
+        with self._write_tx() as conn:
+            row = conn.execute("SELECT * FROM accounts WHERE id = ?", (int(account_id),)).fetchone()
+            if row is None:
+                return None
+            existing = self._enrich_row(row)
+            fp_dto = dict(existing.get("fingerprint") or {})
+            fp_dto["kernelMode"] = norm_mode
+            conn.execute(
+                "UPDATE accounts SET fingerprint_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (serialize_fingerprint(fp_dto), int(account_id)),
+            )
+            updated = conn.execute("SELECT * FROM accounts WHERE id = ?", (int(account_id),)).fetchone()
+        return self._enrich_row(updated) if updated else None
 
     def set_twofa_modified(self, account_id: int, modified: int | bool) -> dict | None:
         with self._connect() as conn:
@@ -2044,6 +2133,9 @@ class DatabaseService:
         result = []
         for r in rows:
             d = dict(r)
+            d["old_password"] = self._decrypt_val(d.get("old_password"))
+            d["old_secret_key"] = self._decrypt_val(d.get("old_secret_key"))
+            d["old_recovery_password"] = self._decrypt_val(d.get("old_recovery_password"))
             d["masked_old_password"] = mask_password(d.get("old_password") or "")
             d["masked_old_secret_key"] = mask_secret(d.get("old_secret_key") or "")
             d["masked_old_recovery_password"] = mask_password(d.get("old_recovery_password") or "")
@@ -2122,8 +2214,8 @@ class DatabaseService:
             cf["browser_last_opened_at"] = now_str
             cf["browser_open_count"] = prev_cnt + 1
             conn.execute(
-                "UPDATE accounts SET custom_fields_json = ? WHERE id = ?",
-                (json.dumps(cf, ensure_ascii=False), int(account_id)),
+                "UPDATE accounts SET custom_fields_json = ?, browser_last_opened_at = ?, browser_open_count = ? WHERE id = ?",
+                (json.dumps(cf, ensure_ascii=False), now_str, prev_cnt + 1, int(account_id)),
             )
             updated = conn.execute("SELECT * FROM accounts WHERE id = ?", (int(account_id),)).fetchone()
         return self._enrich_row(updated)

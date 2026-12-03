@@ -1,3 +1,4 @@
+import inspect
 import sys
 import threading
 import time
@@ -5,9 +6,22 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from src.browser_service import _profile_has_active_lock
+from src.backup_codes_service import BackupCodesService
+from src.browser_service import _camoufox_profile_has_active_lock, _profile_has_active_lock
 from src.browser_window import BrowserWindows
+from src.chrome_uia_service import (
+    ChromeAutomationRunner,
+    inspect_browser_page,
+    read_window_title,
+    try_read_active_browser_url_and_title,
+)
 from src.crash_logger import log_exception
+from src.google_browser_kernels import (
+    close_chromium_profile_and_wait,
+    is_effective_proxy_enabled_for_account,
+    resolve_effective_engine,
+)
+from src.hud_phone_qr import is_camera_verification_window_title, normalize_handoff_url
 from src.login_tools_strip import LoginToolsStrip
 from src.totp_service import generate_totp, normalize_secret
 from src.window_state import _winforms_window
@@ -18,9 +32,29 @@ class _BrowserSession:
     profile_dir: Path
     startup_deadline: float
     runtime_proxy: str = ""
+    pid: int = 0
     strips: dict[int, LoginToolsStrip] = field(default_factory=dict)
     dismissed: set[int] = field(default_factory=set)
     geo_checked: bool = False
+    automation_runner: ChromeAutomationRunner | None = None
+    face_scan_detected: bool = False
+    auto_qr_prompted: bool = False
+
+
+def _windows_for_session(windows, profile_dir: Path, pid: int = 0) -> list[int]:
+    """Call ``windows.windows_for_profile`` passing ``pid`` only when supported."""
+    if windows is None:
+        return []
+    fn = getattr(windows, "windows_for_profile", None)
+    if not callable(fn):
+        return []
+    try:
+        sig = inspect.signature(fn)
+        if "pid" in sig.parameters:
+            return list(fn(profile_dir, pid=int(pid or 0)) or [])
+    except (TypeError, ValueError):
+        pass
+    return list(fn(profile_dir) or [])
 
 
 class LoginToolsPanel:
@@ -52,6 +86,7 @@ class LoginToolsPanel:
         *,
         launching: bool = False,
         runtime_proxy: str = "",
+        pid: int = 0,
     ) -> None:
         if sys.platform != "win32":
             raise RuntimeError("浏览器登录工具仅支持 Windows。")
@@ -66,16 +101,29 @@ class LoginToolsPanel:
             with self._sessions_lock:
                 if self._windows is None:
                     self._windows = BrowserWindows()
-                windows = self._windows.windows_for_profile(profile_dir)
+                windows = _windows_for_session(self._windows, profile_dir, pid)
                 if not launching and not windows:
                     raise RuntimeError("请先从 KeyVault 启动这个账号的浏览器。")
                 session = self._sessions.get(account_id)
                 if session is None:
-                    session = _BrowserSession(profile_dir, 0, runtime_proxy=runtime_proxy)
+                    session = _BrowserSession(
+                        profile_dir, 0, runtime_proxy=runtime_proxy, pid=int(pid or 0)
+                    )
                     self._sessions[account_id] = session
-                elif runtime_proxy and (launching or runtime_proxy != session.runtime_proxy):
-                    session.runtime_proxy = runtime_proxy
-                    session.geo_checked = False
+                else:
+                    if session.profile_dir != profile_dir:
+                        for old_browser in list(session.strips):
+                            self._remove_strip(session, old_browser)
+                        session.profile_dir = profile_dir
+                        session.pid = int(pid or 0)
+                        session.geo_checked = False
+                        session.face_scan_detected = False
+                        session.auto_qr_prompted = False
+                    elif int(pid or 0) > 0:
+                        session.pid = int(pid)
+                    if runtime_proxy and (launching or runtime_proxy != session.runtime_proxy):
+                        session.runtime_proxy = runtime_proxy
+                        session.geo_checked = False
                 session.dismissed.clear()
                 session.startup_deadline = time.monotonic() + 12 if launching else 0
                 self._last_active_account_id = int(account_id)
@@ -100,20 +148,20 @@ class LoginToolsPanel:
                         )
                     except Exception:
                         pass
-                snapshot.append((int(account_id), session.profile_dir, strip_handles))
+                snapshot.append((int(account_id), session.profile_dir, int(session.pid or 0), strip_handles))
             last_id = self._last_active_account_id
             windows = self._windows
 
         if windows is not None and snapshot:
             fg = windows.foreground()
-            for account_id, profile_dir, strip_handles in snapshot:
-                handles = set(windows.windows_for_profile(profile_dir))
+            for account_id, profile_dir, pid, strip_handles in snapshot:
+                handles = set(_windows_for_session(windows, profile_dir, pid))
                 if fg in handles:
                     return int(account_id)
                 for s_hwnd, q_hwnd in strip_handles:
                     if (s_hwnd and fg == s_hwnd) or (q_hwnd and fg == q_hwnd):
                         return int(account_id)
-        if last_id is not None and any(aid == last_id for aid, _, _ in snapshot):
+        if last_id is not None and any(aid == last_id for aid, _, _, _ in snapshot):
             return int(last_id)
         if snapshot:
             return int(snapshot[-1][0])
@@ -179,15 +227,16 @@ class LoginToolsPanel:
         with self._sessions_lock:
             items = list(self._sessions.items())
         for account_id, session in items:
-            handles = set(self._windows.windows_for_profile(session.profile_dir))
+            handles = set(_windows_for_session(self._windows, session.profile_dir, session.pid))
             session.dismissed.intersection_update(handles)
             with self._sessions_lock:
                 for browser in session.strips.keys() - handles:
                     self._remove_strip(session, browser)
                 if not handles:
-                    if time.monotonic() >= session.startup_deadline and not _profile_has_active_lock(
+                    profile_locked = _profile_has_active_lock(
                         session.profile_dir
-                    ):
+                    ) or _camoufox_profile_has_active_lock(session.profile_dir)
+                    if time.monotonic() >= session.startup_deadline and not profile_locked:
                         self._sessions.pop(account_id, None)
                     continue
                 session.startup_deadline = 0
@@ -209,9 +258,12 @@ class LoginToolsPanel:
             if not active_browser and callable(is_child_or_self):
                 for b_hwnd, strip in strip_items:
                     q_hwnd = getattr(strip, "quick_cred_handle", 0)
+                    qr_hwnd = getattr(strip, "phone_qr_handle", 0)
                     s_hwnd = getattr(strip, "handle", 0)
-                    if (s_hwnd and is_child_or_self(s_hwnd, foreground)) or (
-                        q_hwnd and is_child_or_self(q_hwnd, foreground)
+                    if (
+                        (s_hwnd and is_child_or_self(s_hwnd, foreground))
+                        or (q_hwnd and is_child_or_self(q_hwnd, foreground))
+                        or (qr_hwnd and is_child_or_self(qr_hwnd, foreground))
                     ):
                         active_browser = b_hwnd
                         break
@@ -226,6 +278,22 @@ class LoginToolsPanel:
                 with self._sessions_lock:
                     self._last_active_account_id = int(account_id)
                 self._update_visible_strip(account_id, session, active_browser)
+                strip = session.strips.get(active_browser)
+                if strip is not None:
+                    win_title = read_window_title(active_browser)
+                    if is_camera_verification_window_title(win_title):
+                        if not session.face_scan_detected:
+                            session.face_scan_detected = True
+                            eng = str(self._get_effective_engine(account_id)).lower()
+                            if hasattr(strip, "set_face_rescue_visible"):
+                                strip.set_face_rescue_visible(True, is_fp_chromium=(eng == "fp_chromium"))
+                        if not session.auto_qr_prompted:
+                            session.auto_qr_prompted = True
+                            if hasattr(strip, "open_phone_qr_popup"):
+                                try:
+                                    strip.open_phone_qr_popup(auto_triggered=True)
+                                except Exception:
+                                    pass
         with self._sessions_lock:
             has_sessions = bool(self._sessions)
         if not has_sessions:
@@ -261,6 +329,12 @@ class LoginToolsPanel:
                 session.dismissed.add(browser)
                 return
             self._refresh_account(strip, account)
+            if hasattr(strip, "sync_qr_visual_state"):
+                try:
+                    is_google = (account.get("account_type") or "").strip().lower() == "google"
+                    strip.sync_qr_visual_state(is_google and self._is_qr_helper_enabled())
+                except Exception:
+                    pass
             with self._sessions_lock:
                 session.strips[browser] = strip
         elif time.monotonic() - getattr(strip, "last_account_check", 0.0) >= 1:
@@ -336,10 +410,42 @@ class LoginToolsPanel:
         def open_url(url: str) -> None:
             if self._api is None:
                 return
-            threading.Thread(
-                target=lambda: self._api.launch_browser(account_id, target_url=url),
-                daemon=True,
-            ).start()
+            strip = session.strips.get(browser)
+
+            def _run():
+                res = self._api.launch_browser(account_id, target_url=url)
+                if not isinstance(res, dict):
+                    return
+                if not res.get("ok"):
+                    if strip and not strip.form.IsDisposed:
+                        self._marshal_strip_message(
+                            strip, f"⚠ {res.get('error') or '打开链接失败'}", warning=True
+                        )
+                elif res.get("already_running") and res.get("kernel_engine") == "camoufox" and url:
+                    try:
+                        from System import Action
+                        from System.Windows.Forms import Clipboard
+
+                        def _copy_url():
+                            try:
+                                Clipboard.SetDataObject(url, True, 4, 50)
+                            except Exception:
+                                pass
+
+                        if strip and not strip.form.IsDisposed and getattr(strip.form, "InvokeRequired", False):
+                            strip.form.Invoke(Action(_copy_url))
+                        else:
+                            _copy_url()
+                    except Exception:
+                        pass
+                    if strip and not strip.form.IsDisposed:
+                        self._marshal_strip_message(
+                            strip,
+                            "⚠ Camoufox 运行中，链接已复制，请 Ctrl+T 粘贴打开",
+                            warning=True,
+                        )
+
+            threading.Thread(target=_run, daemon=True).start()
 
         def paste_value(value: str) -> None:
             self._paste_value_into_browser_async(session, browser, value)
@@ -401,7 +507,14 @@ class LoginToolsPanel:
             def _run():
                 res = self._api.reset_rejected_session(account_id)
                 if res.get("ok"):
-                    self._api.launch_browser(account_id, target_url="https://accounts.google.com/ServiceLogin")
+                    acc = self._get_account(account_id) or {}
+                    is_google = (acc.get("account_type") or "").strip().lower() == "google"
+                    if is_google:
+                        self._api.launch_browser(
+                            account_id, target_url="https://accounts.google.com/ServiceLogin"
+                        )
+                    else:
+                        self._api.launch_browser(account_id)
                 if strip and not strip.form.IsDisposed:
                     msg = "✓ 已清理异常会话并重载登录页" if res.get("ok") else f"⚠ {res.get('error') or '清理失败'}"
                     self._marshal_strip_message(strip, msg, warning=not res.get("ok"))
@@ -496,9 +609,280 @@ class LoginToolsPanel:
                 else:
                     strip.set_message(f"⚠ {res.get('error') or '绑定失败'}", is_warning=True)
 
+        def get_top_phones() -> list[dict]:
+            if self._api is not None and hasattr(self._api, "db"):
+                try:
+                    return [{"phone": p} for p in (self._api.db.get_top_own_phones(6) or [])]
+                except Exception:
+                    pass
+            return []
+
+        def capture_active_url() -> str | None:
+            url, _ = try_read_active_browser_url_and_title(browser)
+            norm = normalize_handoff_url(url)
+            if norm:
+                return norm
+            snap = inspect_browser_page(browser)
+            norm2 = normalize_handoff_url(snap.address_bar_url)
+            if norm2:
+                return norm2
+            try:
+                from System.Windows.Forms import Clipboard
+
+                if Clipboard.ContainsText():
+                    return normalize_handoff_url(Clipboard.GetText() or "")
+            except Exception:
+                pass
+            return None
+
+        def capture_backup_codes() -> dict:
+            if self._api is None:
+                return {"ok": False, "count": 0}
+            snap = inspect_browser_page(browser)
+            parsed = BackupCodesService.parse_backup_codes(snap.combined_document_text or "")
+            src_note = "HUD无痕抓页安全码"
+            if len(parsed.codes) < 4:
+                from datetime import datetime, timedelta, timezone
+
+                dirs = BackupCodesService.get_candidate_download_directories(session.profile_dir)
+                since_utc = datetime.now(timezone.utc) - timedelta(days=7)
+                acc = self._get_account(account_id) or {}
+                found_match = BackupCodesService.scan_recent_backup_code_files(
+                    dirs, since_utc, acc.get("account") or ""
+                )
+                if found_match and found_match.parsed and found_match.parsed.codes:
+                    parsed = found_match.parsed
+                    src_note = "HUD下载目录导入安全码"
+            if not parsed.codes:
+                return {"ok": False, "count": 0}
+            res = quick_update(
+                account_id,
+                {
+                    "backup_codes": parsed.formatted,
+                    "reason": f"{src_note}({len(parsed.codes)}组)",
+                    "google_confirmed": True,
+                },
+            )
+            return {"ok": bool(res.get("ok")), "count": len(parsed.codes), "formatted": " ".join(parsed.codes)}
+
+        def is_qr_helper_enabled() -> bool:
+            return self._is_qr_helper_enabled()
+
+        def get_kernel_engine() -> str:
+            return self._get_effective_engine(account_id)
+
+        def _resolve_url_after_qr_toggle(raw_url: str | None, enable: bool) -> str:
+            norm = normalize_handoff_url(raw_url)
+            if norm:
+                if "/signin/rejected" in norm.lower():
+                    return "https://accounts.google.com/ServiceLogin"
+                if enable and "gemini-code-assist" in norm.lower() and any(
+                    k in norm.lower() for k in ("challenge/iap/qrcode", "/uplevelingstep", "/v3/signin/continue")
+                ):
+                    return "https://console.cloud.google.com/?cloudshell=true&auto_qr_sms=1"
+                return norm
+            return "https://accounts.google.com/" if enable else "https://myaccount.google.com/"
+
+        def toggle_qr_helper(enable: bool) -> None:
+            strip = session.strips.get(browser)
+            if self._api is None:
+                return
+            captured = capture_active_url()
+            target = _resolve_url_after_qr_toggle(captured, bool(enable))
+            if strip:
+                strip.set_message(
+                    "正在重启加载 QR降级短信助手(待机)..." if enable else "正在卸载插件恢复纯净内核...",
+                    is_warning=bool(enable),
+                )
+
+            def _run():
+                try:
+                    self._api.db.set_google_qr_sms_helper_enabled(bool(enable))
+                    if hasattr(self._api, "save_settings"):
+                        try:
+                            cur_s = self._api._ensure_settings()
+                            cur_s["enable_google_qr_sms_helper"] = bool(enable)
+                            self._api.save_settings(cur_s)
+                        except Exception:
+                            pass
+                    close_chromium_profile_and_wait(
+                        session.profile_dir,
+                        lambda pd: bool(_windows_for_session(self._windows, pd, session.pid))
+                        or _profile_has_active_lock(pd)
+                        or _camoufox_profile_has_active_lock(pd),
+                        tracked_pids=[session.pid] if session.pid else None,
+                    )
+                    self._api.launch_browser(account_id, target_url=target)
+                    if strip and not strip.form.IsDisposed:
+                        from System import Action
+
+                        def _ui():
+                            if not strip.form.IsDisposed:
+                                if hasattr(strip, "sync_qr_visual_state"):
+                                    strip.sync_qr_visual_state(bool(enable))
+                                strip.set_message(
+                                    "✓ QR降级短信助手已启用(待机)" if enable else "✓ 已恢复纯净官方内核",
+                                    is_warning=False,
+                                )
+
+                        if strip.form.InvokeRequired:
+                            strip.form.BeginInvoke(Action(_ui))
+                        else:
+                            _ui()
+                except Exception as exc:
+                    if strip and not strip.form.IsDisposed:
+                        self._marshal_strip_message(strip, f"⚠ 切换失败: {exc}", warning=True)
+
+            threading.Thread(target=_run, daemon=True).start()
+
+        def switch_kernel_chrome(target_url: str = "https://myaccount.google.com/age-verification") -> None:
+            strip = session.strips.get(browser)
+            if self._api is None:
+                return
+            if strip:
+                msg = (
+                    "正在切换原生 Chrome 打开年龄验证..."
+                    if "age-verification" in (target_url or "")
+                    else "正在切换原生 Chrome 浏览器内核..."
+                )
+                strip.set_message(msg)
+
+            def _run():
+                try:
+                    close_chromium_profile_and_wait(
+                        session.profile_dir,
+                        lambda pd: bool(_windows_for_session(self._windows, pd, session.pid))
+                        or _profile_has_active_lock(pd)
+                        or _camoufox_profile_has_active_lock(pd),
+                        tracked_pids=[session.pid] if session.pid else None,
+                    )
+                    self._api.launch_browser(
+                        account_id, target_url=target_url, engine_override="chrome"
+                    )
+                except Exception as exc:
+                    if strip and not strip.form.IsDisposed:
+                        self._marshal_strip_message(strip, f"⚠ 切换 Chrome 失败: {exc}", warning=True)
+
+            threading.Thread(target=_run, daemon=True).start()
+
+        def _ensure_runner() -> ChromeAutomationRunner:
+            if session.automation_runner is None:
+                def find_live_hwnd() -> int:
+                    ws = _windows_for_session(self._windows, session.profile_dir, session.pid)
+                    return int(ws[0]) if ws else int(browser)
+
+                def on_prog(kind: str, msg: str, warn: bool) -> None:
+                    cur_strip = session.strips.get(browser) or next(iter(session.strips.values()), None)
+                    if cur_strip and not cur_strip.form.IsDisposed:
+                        from System import Action
+
+                        def _ui():
+                            if cur_strip.form.IsDisposed:
+                                return
+                            cur_strip.set_message(msg, is_warning=warn)
+                            qc = getattr(cur_strip, "_quick_cred_form", None)
+                            if qc is not None and not qc.form.IsDisposed:
+                                if kind == "BackupCodes":
+                                    qc.set_auto_fetch_state(True, msg, warning=warn)
+                                elif kind == "CombinedHarden":
+                                    qc.set_combined_harden_state(True, msg, warning=warn)
+
+                        try:
+                            if cur_strip.form.InvokeRequired:
+                                cur_strip.form.BeginInvoke(Action(_ui))
+                            else:
+                                _ui()
+                        except Exception:
+                            pass
+
+                def on_acc_upd(updated_dto: dict) -> None:
+                    if callable(self._on_account_updated):
+                        try:
+                            legacy = self._get_account(account_id)
+                            if legacy:
+                                self._on_account_updated(legacy)
+                        except Exception:
+                            pass
+
+                def on_state(active_kind: str) -> None:
+                    cur_strip = session.strips.get(browser) or next(iter(session.strips.values()), None)
+                    if cur_strip and not cur_strip.form.IsDisposed:
+                        from System import Action
+
+                        def _ui():
+                            if cur_strip.form.IsDisposed:
+                                return
+                            if hasattr(cur_strip, "set_auto_task_running"):
+                                cur_strip.set_auto_task_running(active_kind)
+                            qc = getattr(cur_strip, "_quick_cred_form", None)
+                            if qc is not None and not qc.form.IsDisposed and not active_kind:
+                                qc.set_auto_fetch_state(False)
+                                qc.set_combined_harden_state(False)
+
+                        try:
+                            if cur_strip.form.InvokeRequired:
+                                cur_strip.form.BeginInvoke(Action(_ui))
+                            else:
+                                _ui()
+                        except Exception:
+                            pass
+
+                session.automation_runner = ChromeAutomationRunner(
+                    self._api.db,
+                    account_id,
+                    find_live_hwnd,
+                    lambda u: open_url(u),
+                    on_progress=on_prog,
+                    on_account_updated=on_acc_upd,
+                    on_task_state_changed=on_state,
+                )
+            return session.automation_runner
+
+        def run_auto_task(task_kind: str, **kwargs) -> None:
+            if self._api is None:
+                return
+            runner = _ensure_runner()
+            if runner.active_task:
+                cur_strip = session.strips.get(browser)
+                if cur_strip:
+                    cur_strip.set_message("⚠ 当前已有自动化在执行，请先停止", is_warning=True)
+                return
+
+            def _worker():
+                if task_kind == "BackupCodes":
+                    runner.run_auto_backup_codes()
+                elif task_kind == "KickDevices":
+                    runner.run_auto_kick_devices()
+                elif task_kind == "ChangePhone":
+                    runner.run_auto_phone_change(str(kwargs.get("target_phone") or ""))
+                elif task_kind == "Replace2SvPhone":
+                    runner.run_auto_2sv_phone_replace(str(kwargs.get("target_phone") or ""))
+                elif task_kind == "ChangeRecoveryEmail":
+                    runner.run_auto_recovery_email_change(str(kwargs.get("target_recovery") or ""))
+                elif task_kind == "RotateTwoFa":
+                    runner.run_auto_2fa_rotate()
+                elif task_kind == "CombinedHarden":
+                    runner.run_auto_combined_harden(
+                        str(kwargs.get("target_phone") or ""),
+                        str(kwargs.get("target_recovery") or ""),
+                    )
+
+            threading.Thread(target=_worker, name=f"kv-uia-{task_kind}-{account_id}", daemon=True).start()
+
+        def cancel_auto_task() -> None:
+            if session.automation_runner is not None:
+                session.automation_runner.cancel()
+                cur_strip = session.strips.get(browser)
+                if cur_strip:
+                    cur_strip.set_message("⏹ 正在停止自动化流程...", is_warning=True)
+
+        def get_active_auto_task() -> str:
+            return session.automation_runner.active_task if session.automation_runner else ""
+
         return {
             "get_totp_offset": get_offset,
             "get_top_recovery": get_top_recovery,
+            "get_top_phones": get_top_phones,
             "quick_update": quick_update,
             "open_url": open_url,
             "paste_value": paste_value,
@@ -512,7 +896,40 @@ class LoginToolsPanel:
             "toggle_url_intercept": toggle_url_intercept,
             "copy_persona": copy_persona,
             "bind_2fa_clipboard": bind_2fa_clipboard,
+            "capture_active_url": capture_active_url,
+            "capture_backup_codes": capture_backup_codes,
+            "is_qr_helper_enabled": is_qr_helper_enabled,
+            "toggle_qr_helper": toggle_qr_helper,
+            "get_kernel_engine": get_kernel_engine,
+            "switch_kernel_chrome": switch_kernel_chrome,
+            "run_auto_task": run_auto_task,
+            "cancel_auto_task": cancel_auto_task,
+            "get_active_auto_task": get_active_auto_task,
         }
+
+    def _is_qr_helper_enabled(self) -> bool:
+        if self._api is None or not hasattr(self._api, "db"):
+            return False
+        try:
+            return bool((self._api.db.get_app_settings_dto() or {}).get("enableGoogleQrSmsHelper"))
+        except Exception:
+            return False
+
+    def _get_effective_engine(self, account_id: int) -> str:
+        acc = self._get_account(account_id) or {}
+        if self._api is not None:
+            try:
+                acc_dto = self._api.db.get_account_dto(int(account_id)) if hasattr(self._api, "db") else None
+                cfg = self._api._ensure_settings() if hasattr(self._api, "_ensure_settings") else {}
+                return resolve_effective_engine(
+                    acc,
+                    cfg,
+                    (acc_dto or {}).get("fingerprint"),
+                )
+            except Exception:
+                pass
+        fp = acc.get("fp_config") or {}
+        return str(fp.get("kernelMode") or "chrome").strip().lower() or "chrome"
 
     def _marshal_strip_message(self, strip: LoginToolsStrip, msg: str, *, warning: bool = False) -> None:
         from System import Action
@@ -564,9 +981,15 @@ class LoginToolsPanel:
             if not acc:
                 return
             fp = acc.get("fp_config") or {}
-            proxy_node = str(fp.get("proxy_node") or "").strip()
-            proxy = str(session.runtime_proxy or "").strip()
-            if not proxy and proxy_node:
+            settings = {}
+            try:
+                settings = self._api._ensure_settings()
+            except Exception:
+                pass
+            proxy_enabled = is_effective_proxy_enabled_for_account(acc, settings)
+            proxy_node = str(fp.get("proxy_node") or "").strip() if proxy_enabled else ""
+            proxy = str(session.runtime_proxy or "").strip() if proxy_enabled else ""
+            if proxy_enabled and not proxy and proxy_node:
                 slot_info = get_sidecar_proxy_manager().get_account_slot_info(account_id)
                 if slot_info and str(slot_info.get("proxy_url") or "").strip():
                     proxy = str(slot_info["proxy_url"]).strip()
@@ -582,8 +1005,11 @@ class LoginToolsPanel:
                         True,
                     )
                     return
-            if not proxy:
+            if proxy_enabled and not proxy:
                 proxy = str(fp.get("proxy") or "").strip()
+            if not proxy_enabled:
+                _apply_geo_ui("● 直连模式", "当前 Google 账号默认直连启动（未启用代理）", False)
+                return
 
             geo = probe_proxy_geo(proxy, timeout=6.0)
             if getattr(strip.form, "IsDisposed", False):
@@ -797,7 +1223,7 @@ class LoginToolsPanel:
         from System.Windows.Forms import Clipboard
 
         strip = session.strips.get(browser)
-        if strip is None or browser not in self._windows.windows_for_profile(session.profile_dir):
+        if strip is None or browser not in _windows_for_session(self._windows, session.profile_dir, session.pid):
             return
         if self._windows.foreground() != browser:
             return
@@ -833,7 +1259,11 @@ class LoginToolsPanel:
             self._remove_strip(session, browser)
 
     def _remove_strip(self, session: _BrowserSession, browser: int) -> None:
+        if session.automation_runner is not None and not session.strips:
+            session.automation_runner.cancel()
         strip = session.strips.pop(browser, None)
+        if not session.strips and session.automation_runner is not None:
+            session.automation_runner.cancel()
         if strip is not None:
             self._windows.hide_toolbar(strip.handle)
             if hasattr(strip, "dispose"):

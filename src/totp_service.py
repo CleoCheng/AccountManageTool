@@ -241,3 +241,37 @@ def generate_account_persona(region: str = "US", domain: str = "gmail.com") -> d
         "suggested_email": f"{username}@{clean_domain}",
         "password": generate_strong_password(16),
     }
+
+
+def extract_secret_from_uri(uri: str | None) -> str:
+    """Extract normalized Base32 secret from an otpauth://totp URI if present and valid."""
+    raw = str(uri or "").strip()
+    if not raw.lower().startswith("otpauth://"):
+        return ""
+    norm = normalize_secret(raw)
+    return norm if is_valid_base32(norm) else ""
+
+
+def is_valid_base32(secret: str | None) -> bool:
+    """Return True when the secret contains valid non-empty Base32 bytes."""
+    cleaned = normalize_secret(secret or "")
+    if len(cleaned) < 8 or not re.fullmatch(r"[A-Z2-7]+=*", cleaned):
+        return False
+    pad_len = (8 - (len(cleaned) % 8)) % 8
+    try:
+        decoded = base64.b32decode(cleaned + ("=" * pad_len), casefold=True)
+        return len(decoded) > 0
+    except Exception:
+        return False
+
+
+def get_current_and_next_code(secret: str | None, offset_seconds: int = 0) -> tuple[str, str, int, int]:
+    """Return (current_code, next_code, seconds_remaining, server_unix_seconds)."""
+    now = int(time.time()) + int(offset_seconds or 0)
+    remaining = 30 - (now % 30)
+    cur = generate_totp(secret or "", at_time=now, offset_seconds=0)
+    if not cur["valid"]:
+        return ("", "", remaining, now)
+    nxt = generate_totp(secret or "", at_time=now + 30, offset_seconds=0)
+    return (cur["code"], nxt["code"], remaining, now)
+
