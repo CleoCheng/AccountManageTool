@@ -1782,7 +1782,7 @@ async function showFloatingLoginTools(accountId = state.loginToolsAccountId) {
     showToast("该账号已售出，已禁止贴到浏览器以避免误触风控");
     return;
   }
-  let error = "无法打开悬浮登录工具，可在 KeyVault 主窗口复制。";
+  let error = "无法打开悬浮登录工具，可在 AccountManageTool 主窗口复制。";
   try {
     const result = await callApi("show_login_tools", accountId);
     if (result?.ok) {

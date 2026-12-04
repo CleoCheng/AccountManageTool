@@ -264,7 +264,7 @@ def main() -> None:
         if sys.platform == "win32" and settings.get("url_interception_enabled"):
             enable_windows_url_interception(base_dir=base_dir)
 
-        title = "KeyVault · 全平台账号与凭据管家"
+        title = "AccountManageTool · 全平台账号与凭据管家"
         index_html = web_dir / "index.html"
         window = webview.create_window(
             title=title,

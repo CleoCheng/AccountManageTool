@@ -1534,7 +1534,7 @@ class LoginToolsStrip:
         border_btn = Color.FromArgb(71, 85, 105)
 
         form = Form()
-        form.Text = "KeyVault · 紫盾领航栏"
+        form.Text = "AccountManageTool · 紫盾领航栏"
         form.FormBorderStyle = getattr(FormBorderStyle, "None")
         form.StartPosition = FormStartPosition.Manual
         form.ShowInTaskbar = False
@@ -1828,7 +1828,7 @@ class LoginToolsStrip:
             font_size=10.0,
         )
         btn_close.Margin = Padding(round(4 * dpi_scale), 0, 0, 0)
-        tooltip.SetToolTip(btn_close, "关闭领航栏（不影响已打开的浏览器，可在 KeyVault 点「贴到浏览器」重开）")
+        tooltip.SetToolTip(btn_close, "关闭领航栏（不影响已打开的浏览器，可在 AccountManageTool 点「贴到浏览器」重开）")
         btn_close.Click += lambda _s, _e: self._close_cb()
 
         right_flow.Controls.Add(btn_close)

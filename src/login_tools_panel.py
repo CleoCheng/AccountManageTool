@@ -103,7 +103,7 @@ class LoginToolsPanel:
                     self._windows = BrowserWindows()
                 windows = _windows_for_session(self._windows, profile_dir, pid)
                 if not launching and not windows:
-                    raise RuntimeError("请先从 KeyVault 启动这个账号的浏览器。")
+                    raise RuntimeError("请先从 AccountManageTool 启动这个账号的浏览器。")
                 session = self._sessions.get(account_id)
                 if session is None:
                     session = _BrowserSession(
@@ -1000,7 +1000,7 @@ class LoginToolsPanel:
                         (
                             f"⚠️ 绑定节点 [{proxy_node}] 未获取到独立隔离槽位，\n"
                             "为防止误测共享端口 (17899)，已跳过出口检测。\n"
-                            "请通过 KeyVault 重新启动浏览器或执行单账号测活。"
+                            "请通过 AccountManageTool 重新启动浏览器或执行单账号测活。"
                         ),
                         True,
                     )

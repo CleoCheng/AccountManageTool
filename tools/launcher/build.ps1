@@ -1,11 +1,11 @@
-# Rebuilds KeyVault.exe from KeyVaultLauncher.cs using the C# compiler bundled with .NET Framework 4.x
+# Rebuilds AccountManageTool.exe from AccountManageToolLauncher.cs using the C# compiler bundled with .NET Framework 4.x
 # (preinstalled on Windows 10/11, no Visual Studio required).
 # Usage (from repo root):  powershell -ExecutionPolicy Bypass -File tools\launcher\build.ps1
 $ErrorActionPreference = "Stop"
 $root = Resolve-Path (Join-Path $PSScriptRoot "..\..")
-$src  = Join-Path $PSScriptRoot "KeyVaultLauncher.cs"
+$src  = Join-Path $PSScriptRoot "AccountManageToolLauncher.cs"
 $icon = Join-Path $root "web\icon.ico"
-$out  = Join-Path $root "KeyVault.exe"
+$out  = Join-Path $root "AccountManageTool.exe"
 
 $csc = @(
     "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe",

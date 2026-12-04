@@ -1,4 +1,4 @@
-// KeyVault.exe - tiny Windows launcher that starts main.py with pythonw.exe (no console window).
+// AccountManageTool.exe - tiny Windows launcher that starts main.py with pythonw.exe (no console window).
 // Build: powershell -ExecutionPolicy Bypass -File tools\launcher\build.ps1
 using System;
 using System.Collections.Generic;
@@ -10,8 +10,8 @@ using System.Text.RegularExpressions;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("KeyVault Account Manager")]
-[assembly: AssemblyProduct("KeyVault")]
+[assembly: AssemblyTitle("AccountManageTool")]
+[assembly: AssemblyProduct("AccountManageTool")]
 [assembly: AssemblyVersion("2.0.0.0")]
 [assembly: AssemblyFileVersion("2.0.0.0")]
 
@@ -161,7 +161,7 @@ class Launcher {
         string baseDir = AppDomain.CurrentDomain.BaseDirectory;
         string mainPy = Path.Combine(baseDir, "main.py");
         if (!File.Exists(mainPy)) {
-            MessageBox.Show("未找到 main.py，请确保 KeyVault.exe 位于项目根目录。", "KeyVault 启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show("未找到 main.py，请确保 AccountManageTool.exe 位于项目根目录。", "AccountManageTool 启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
         string pyw = FindPythonw(baseDir);
@@ -181,7 +181,7 @@ class Launcher {
         try {
             Process.Start(psi);
         } catch (Exception ex) {
-            MessageBox.Show("启动 Python 环境失败: " + ex.Message + "\n请确认已安装 Python 及 requirements.txt 依赖。", "KeyVault 启动错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show("启动 Python 环境失败: " + ex.Message + "\n请确认已安装 Python 及 requirements.txt 依赖。", "AccountManageTool 启动错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 }

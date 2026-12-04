@@ -2,7 +2,7 @@
 
 **文档状态**: 设计评审中 (Reviewing)  
 **创建日期**: 2026-11-04  
-**目标系统**: KeyVault · 全平台账号与凭据管家 (`g-c-AccountTool`)
+**目标系统**: KeyVault · 全平台账号与凭据管家 (`AccountManageTool`)
 
 ---
 

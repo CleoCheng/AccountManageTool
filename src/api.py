@@ -564,7 +564,7 @@ class AccountApi:
 
     def show_login_tools(self, account_id: int) -> dict:
         if self._show_login_tools is None:
-            return {"ok": False, "error": "悬浮登录工具不可用，可在 KeyVault 主窗口复制。"}
+            return {"ok": False, "error": "悬浮登录工具不可用，可在 AccountManageTool 主窗口复制。"}
         account = self.db.get_account(int(account_id))
         if not account:
             return {"ok": False, "error": "该账号无法使用悬浮登录工具。"}
@@ -575,7 +575,7 @@ class AccountApi:
         except RuntimeError as exc:
             return {"ok": False, "error": str(exc)}
         except Exception:
-            return {"ok": False, "error": "无法打开悬浮登录工具，可在 KeyVault 主窗口复制。"}
+            return {"ok": False, "error": "无法打开悬浮登录工具，可在 AccountManageTool 主窗口复制。"}
         return {"ok": True}
 
     def launch_browser(

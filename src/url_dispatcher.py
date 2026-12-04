@@ -473,7 +473,7 @@ def _read_hkcu_command(prog_id: str) -> str:
 
 def _is_keyvault_cmd(cmd: str | None) -> bool:
     low = (cmd or "").lower()
-    return bool(low and ("keyvault" in low or "main.py" in low))
+    return bool(low and ("accountmanagetool" in low or "keyvault" in low or "main.py" in low))
 
 
 def _hkcu_command_exists(prog_id: str) -> tuple[bool, str]:
@@ -517,9 +517,10 @@ def _resolve_dispatch_command(base_dir: Path | None = None) -> str:
     if getattr(sys, "frozen", False):
         return f'"{sys.executable}" --url "%1"'
     root = Path(base_dir).resolve() if base_dir else Path(__file__).resolve().parent.parent
-    launcher = root / "KeyVault.exe"
-    if launcher.is_file():
-        return f'"{launcher}" --url "%1"'
+    for launcher_name in ("AccountManageTool.exe", "KeyVault.exe"):
+        launcher = root / launcher_name
+        if launcher.is_file():
+            return f'"{launcher}" --url "%1"'
     py_exe = Path(sys.executable)
     pyw = py_exe.with_name("pythonw.exe")
     runner = str(pyw if pyw.is_file() else py_exe)
